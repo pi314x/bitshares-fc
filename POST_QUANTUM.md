@@ -3,39 +3,48 @@
 The full migration plan lives in `bitshares-core/POST_QUANTUM_MIGRATION.md`.
 This file covers the fc part: the crypto library layer.
 
-## NIST algorithms to provide
+Security target: no single broken algorithm or implementation bug may compromise
+consensus. This applies whether the break comes from quantum computers or from
+AI-accelerated cryptanalysis.
 
-| Standard | Algorithm | Parameter sets | Use in BitShares |
+## Algorithms (NIST)
+
+| Standard | Algorithm | Parameter sets | Use |
 |---|---|---|---|
-| FIPS 204 | ML-DSA | 44, 65 (87 optional) | Transaction, block and node signatures |
-| FIPS 205 | SLH-DSA | SHA2-128s (128f optional) | Owner / cold keys |
-| FIPS 206 (draft) | FN-DSA | 512 | Later, once finalised |
-| FIPS 203 | ML-KEM | 768 (1024 optional) | Memo encryption, P2P handshake |
-| HQC (pending) | HQC | 128 / 192 | Non-lattice KEM, combined with ML-KEM |
-| SP 800-227 | Hybrid KEM | ECDH(secp256k1) + ML-KEM-768 | Transition phase |
+| FIPS 204 | ML-DSA | 65, 87 | Lattice half of dual signatures |
+| FIPS 205 | SLH-DSA | SHA2-128s, SHA2-128f, SHA2-192s, SHAKE-256s | Hash-based half of dual signatures; recovery keys |
+| FIPS 203 | ML-KEM | 1024 | KEM component |
+| HQC (pending) | HQC | 256 | Non-lattice KEM component |
+| SP 800-227 / 800-56C | Hybrid KEM combiner | ECDH + ML-KEM + HQC → HKDF-SHA-512 | Memos, P2P |
+| FIPS 206 (draft) | FN-DSA | 512 | Optional, later |
 
-**Crypto-agility (see core plan §2.1):** Anthropic's Dec 2026 papers show a theoretical,
-impractical (> 2^1000 quantum steps per CIRG) quantum attack on structured lattices. ML-DSA
-and ML-KEM remain the defaults, but the API must be fully scheme-agile so any single
-scheme can be disabled. SLH-DSA and, later, HQC provide a second, non-lattice family.
-
-SP 800-208 stateful schemes (LMS / XMSS) are deliberately excluded: reusing their state by
-accident (e.g. a node restored from backup) breaks security.
+Excluded: SP 800-208 stateful schemes (LMS / XMSS), because reusing their state
+by accident breaks the key.
 
 ## Planned work
 
-1. `include/fc/crypto/pq.hpp` + `src/crypto/pq_*.cpp`
-   - `enum class pq_scheme : uint8_t { ml_dsa_44 = 1, ml_dsa_65 = 2, slh_dsa_sha2_128s = 3, ... }`
-   - `pq_private_key` (zeroized on destruction), `pq_public_key`, `pq_signature`
-   - `keygen_from_seed(scheme, seed)` (deterministic, FIPS 204 / 205 seed-based keygen)
-   - `sign(digest)` / `verify(digest, sig)`: pure variants only, empty context string
-   - `ml_kem_768::keygen / encaps / decaps`, plus a hybrid combiner with ECDH
-   - `commitment()` = `0x10 + scheme || SHA3-256(public_key)` (33 bytes, fits `public_key_type`)
-2. Backend selection: CMake `FC_PQ_IMPL=vendored|openssl`.
-   - `vendored` (required for consensus nodes): a pinned copy under `vendor/` of PQ Code
-     Package (`mldsa-native`, `mlkem-native`) or PQClean / liboqs.
-   - `openssl`: OpenSSL >= 3.5 native ML-DSA / SLH-DSA / ML-KEM.
-3. Serialization: `FC_REFLECT`, `fc::raw::pack` / `unpack` with strict size checks per scheme.
-4. Tests (`tests/crypto/pq_test.cpp`): NIST ACVP / KAT vectors, a cross-backend
-   consistency check, malformed input, fuzz targets, benchmarks.
+1. `include/fc/crypto/pq.hpp` + `src/crypto/pq_*.cpp`:
+   - `enum class pq_scheme : uint8_t`: each scheme has a stable id that never changes.
+   - `pq_private_key`: zeroized on destruction, never serialized unencrypted.
+   - `pq_public_key`, `pq_signature`.
+   - `keygen_from_seed(scheme, seed)`: deterministic, as in FIPS 204 / 205.
+   - `sign(digest)`: ML-DSA hedged mode; pure variants only; empty context.
+   - `verify(digest, sig)`: **dual verification** with two independent
+     implementations; the result counts only if both agree.
+   - `commitment()` = `(0x10 + scheme) || SHA3-256(public_key)`, 33 bytes.
+   - `recovery_commitment(pk, salt)` = `SHA-256(pk||salt) || SHA3-256(pk||salt)`.
+   - `hybrid_kem::encaps / decaps`, using the combiner from the core plan §4.2.
+2. Backends:
+   - Primary (vendored, pinned): PQ Code Package `mldsa-native` / `mlkem-native`
+     (formally verified core routines) and an SLH-DSA reference implementation.
+   - Secondary, for dual verification: OpenSSL >= 3.5 or libcrux.
+   - CMake: `FC_PQ_DUAL_VERIFY=ON` is required for consensus nodes.
+3. Serialization: `FC_REFLECT` and `fc::raw::pack` / `unpack`, with exact size checks per
+   scheme before any memory is allocated.
+4. Assurance:
+   - NIST ACVP / KAT vectors and a cross-backend consistency suite.
+   - Fuzz targets for every parser.
+   - Timing-leak tests for signing.
+   - ASan / UBSan CI.
+   - External audit before HF-PQ1.
 5. `fc::ecc` stays unchanged so historical blocks still validate.
