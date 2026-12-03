@@ -11,7 +11,12 @@ This file covers the fc part: the crypto library layer.
 | FIPS 205 | SLH-DSA | SHA2-128s (128f optional) | Owner / cold keys |
 | FIPS 206 (draft) | FN-DSA | 512 | Later, once finalised |
 | FIPS 203 | ML-KEM | 768 (1024 optional) | Memo encryption, P2P handshake |
+| HQC (pending) | HQC | 128 / 192 | Non-lattice KEM, combined with ML-KEM |
 | SP 800-227 | Hybrid KEM | ECDH(secp256k1) + ML-KEM-768 | Transition phase |
+
+**Priority order (see core plan §2.1, lattice hardness reports of Nov 2026):** SLH-DSA
+first (hash-based, unaffected), then ML-DSA / ML-KEM, then HQC once NIST finalises it.
+The API must be fully scheme-agile so any single scheme can be disabled.
 
 SP 800-208 stateful schemes (LMS / XMSS) are deliberately excluded: reusing their state by
 accident (e.g. a node restored from backup) breaks security.
