@@ -52,4 +52,13 @@ by accident breaks the key.
    - Timing-leak tests for signing.
    - ASan / UBSan CI.
    - External audit before HF-PQ1.
-5. `fc::ecc` stays unchanged so historical blocks still validate.
+5. Canary keys (core plan §6.9): `canary_public_key(scheme, published_seed)` builds a
+   valid public key for which no private key is known (ECDSA via hash-to-curve; ML-DSA
+   and SLH-DSA from seed-derived public components), with published test vectors.
+6. Cross-architecture determinism: consensus verification uses the portable C paths,
+   unless CI proves that the optimised x86-64 / ARM64 paths give identical results on
+   random and adversarial inputs.
+7. Key derivation: `HKDF-SHA-512(seed, "BTS-PQ/" || scheme || "/" || role || "/" || index)`.
+   There are no password-based key generation helpers for PQ keys, except an Argon2id
+   wrapper for the light profile.
+8. `fc::ecc` stays unchanged so historical blocks still validate.
