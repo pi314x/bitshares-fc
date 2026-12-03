@@ -14,9 +14,10 @@ This file covers the fc part: the crypto library layer.
 | HQC (pending) | HQC | 128 / 192 | Non-lattice KEM, combined with ML-KEM |
 | SP 800-227 | Hybrid KEM | ECDH(secp256k1) + ML-KEM-768 | Transition phase |
 
-**Priority order (see core plan §2.1, lattice hardness reports of Nov 2026):** SLH-DSA
-first (hash-based, unaffected), then ML-DSA / ML-KEM, then HQC once NIST finalises it.
-The API must be fully scheme-agile so any single scheme can be disabled.
+**Crypto-agility (see core plan §2.1):** Anthropic's Dec 2026 papers show a theoretical,
+impractical (> 2^1000 quantum steps per CIRG) quantum attack on structured lattices. ML-DSA
+and ML-KEM remain the defaults, but the API must be fully scheme-agile so any single
+scheme can be disabled. SLH-DSA and, later, HQC provide a second, non-lattice family.
 
 SP 800-208 stateful schemes (LMS / XMSS) are deliberately excluded: reusing their state by
 accident (e.g. a node restored from backup) breaks security.
