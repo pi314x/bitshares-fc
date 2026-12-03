@@ -14,7 +14,7 @@ AI-accelerated cryptanalysis.
 | FIPS 204 | ML-DSA | 65, 87 | Lattice half of dual signatures |
 | FIPS 205 | SLH-DSA | SHA2-128s, SHA2-128f, SHA2-192s, SHAKE-256s | Hash-based half of dual signatures; recovery keys |
 | FIPS 203 | ML-KEM | 1024 | KEM component |
-| HQC (pending) | HQC | 256 | Non-lattice KEM component |
+| HQC (pending) | HQC | 128 | Non-lattice KEM component |
 | SP 800-227 / 800-56C | Hybrid KEM combiner | ECDH + ML-KEM + HQC → HKDF-SHA-512 | Memos, P2P |
 | FIPS 206 (draft) | FN-DSA | 512 | Optional, later |
 
@@ -37,7 +37,12 @@ by accident breaks the key.
 2. Backends:
    - Primary (vendored, pinned): PQ Code Package `mldsa-native` / `mlkem-native`
      (formally verified core routines) and an SLH-DSA reference implementation.
-   - Secondary, for dual verification: OpenSSL >= 3.5 or libcrux.
+   - Secondary, for dual verification: a second, independent implementation, also vendored
+     and pinned (e.g. PQClean or libcrux).
+   - The system OpenSSL must **never** be used in consensus verification: version
+     differences could split the chain. OpenSSL >= 3.5 may be used by wallets and P2P.
+   - Dual verification rule: valid only if both accept. A disagreement is treated as
+     invalid and raises an alert; it never halts block production.
    - CMake: `FC_PQ_DUAL_VERIFY=ON` is required for consensus nodes.
 3. Serialization: `FC_REFLECT` and `fc::raw::pack` / `unpack`, with exact size checks per
    scheme before any memory is allocated.
