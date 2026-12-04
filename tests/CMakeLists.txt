@@ -13,6 +13,10 @@ target_link_libraries( bloom_test fc )
 add_executable( hmac_test hmac_test.cpp )
 target_link_libraries( hmac_test fc )
 
+add_executable( pq_test all_tests.cpp crypto/pq_tests.cpp )
+target_link_libraries( pq_test fc )
+target_compile_definitions( pq_test PRIVATE FC_PQ_VECTOR_DIR="${CMAKE_CURRENT_SOURCE_DIR}/crypto/pq_vectors" )
+
 add_executable( ecc_test crypto/ecc_test.cpp )
 target_link_libraries( ecc_test fc )
 
@@ -36,6 +40,7 @@ add_executable( all_tests all_tests.cpp
                           crypto/base_n_tests.cpp
                           crypto/bigint_test.cpp
                           crypto/blind.cpp
+                          crypto/pq_tests.cpp
                           crypto/rand_test.cpp
                           crypto/sha_tests.cpp
                           io/json_tests.cpp
@@ -59,3 +64,4 @@ add_executable( all_tests all_tests.cpp
                           api_tests.cpp
                           )
 target_link_libraries( all_tests fc )
+target_compile_definitions( all_tests PRIVATE FC_PQ_VECTOR_DIR="${CMAKE_CURRENT_SOURCE_DIR}/crypto/pq_vectors" )

@@ -157,6 +157,62 @@ ENDIF( LIBCXX_HAVE_CXX_ATOMICS_WITH_LIB )
 
 find_package(OpenSSL REQUIRED)
 
+# Post-quantum cryptography (fc::pq), see POST_QUANTUM.md.
+# - Primary implementations: vendored PQ Code Package libraries at pinned versions
+#   (vendor/mldsa-native, vendor/mlkem-native, vendor/slhdsa-c), portable C only.
+# - Second, independent verifier: OpenSSL >= 3.5 (ML-DSA / SLH-DSA). Consensus builds
+#   must link the pinned, statically built OpenSSL from scripts/build-openssl-pq.sh.
+OPTION( FC_PQ_DUAL_VERIFY "Accept PQ signatures only if both independent implementations agree (required for consensus nodes)" ON )
+MESSAGE( STATUS "FC_PQ_DUAL_VERIFY: ${FC_PQ_DUAL_VERIFY}" )
+if( OPENSSL_VERSION VERSION_LESS "3.5.0" )
+  message( FATAL_ERROR "fc's post-quantum layer requires OpenSSL >= 3.5 (found ${OPENSSL_VERSION}). "
+                       "Build the pinned version with scripts/build-openssl-pq.sh <prefix> "
+                       "and configure with -DOPENSSL_ROOT_DIR=<prefix>." )
+endif()
+# OpenSSL is the second, independent PQ verifier. All consensus nodes must use the same
+# pinned release, so that a behaviour change in another OpenSSL version cannot split the chain.
+set( FC_PQ_OPENSSL_PINNED_VERSION "3.5.10" CACHE STRING "OpenSSL release pinned for PQ dual verification" )
+OPTION( FC_PQ_REQUIRE_PINNED_OPENSSL "Fail the build unless OpenSSL is exactly the pinned release" OFF )
+if( NOT OPENSSL_VERSION VERSION_EQUAL FC_PQ_OPENSSL_PINNED_VERSION )
+  if( FC_PQ_REQUIRE_PINNED_OPENSSL )
+    message( FATAL_ERROR "OpenSSL ${OPENSSL_VERSION} found, but ${FC_PQ_OPENSSL_PINNED_VERSION} is required "
+                         "(FC_PQ_REQUIRE_PINNED_OPENSSL=ON). Use scripts/build-openssl-pq.sh." )
+  else()
+    message( WARNING "OpenSSL ${OPENSSL_VERSION} is not the pinned release ${FC_PQ_OPENSSL_PINNED_VERSION}. "
+                     "Do not use this build for a consensus node." )
+  endif()
+endif()
+
+set( FC_PQ_VENDOR_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendor" )
+set( FC_PQ_SLHDSA_SOURCES
+     ${FC_PQ_VENDOR_DIR}/slhdsa-c/sha2_256.c
+     ${FC_PQ_VENDOR_DIR}/slhdsa-c/sha2_512.c
+     ${FC_PQ_VENDOR_DIR}/slhdsa-c/sha3_api.c
+     ${FC_PQ_VENDOR_DIR}/slhdsa-c/sha3_f1600.c
+     ${FC_PQ_VENDOR_DIR}/slhdsa-c/slh_dsa.c
+     ${FC_PQ_VENDOR_DIR}/slhdsa-c/slh_prehash.c
+     ${FC_PQ_VENDOR_DIR}/slhdsa-c/slh_sha2.c
+     ${FC_PQ_VENDOR_DIR}/slhdsa-c/slh_shake.c )
+add_library( fc_pq_vendor STATIC
+             src/crypto/pq/mldsa_native_all.c
+             src/crypto/pq/mlkem_native_all.c
+             ${FC_PQ_SLHDSA_SOURCES} )
+set_target_properties( fc_pq_vendor PROPERTIES LINKER_LANGUAGE C C_STANDARD 99 POSITION_INDEPENDENT_CODE ON )
+target_include_directories( fc_pq_vendor PRIVATE
+                            ${CMAKE_CURRENT_SOURCE_DIR}/src/crypto/pq
+                            ${FC_PQ_VENDOR_DIR}/mldsa-native/mldsa
+                            ${FC_PQ_VENDOR_DIR}/mlkem-native/mlkem
+                            ${FC_PQ_VENDOR_DIR}/slhdsa-c )
+if( MSVC )
+  set_source_files_properties( ${FC_PQ_SLHDSA_SOURCES} PROPERTIES COMPILE_FLAGS
+                               "/FI${CMAKE_CURRENT_SOURCE_DIR}/src/crypto/pq/slh_namespace.h" )
+else()
+  # Vendored code is compiled as published; its warnings are upstream's business.
+  target_compile_options( fc_pq_vendor PRIVATE -w )
+  set_source_files_properties( ${FC_PQ_SLHDSA_SOURCES} PROPERTIES COMPILE_FLAGS
+                               "-include ${CMAKE_CURRENT_SOURCE_DIR}/src/crypto/pq/slh_namespace.h" )
+endif()
+
 set( fc_sources
      src/popcount.cpp
      src/variant.cpp
@@ -213,6 +269,7 @@ set( fc_sources
      src/crypto/sha224.cpp
      src/crypto/sha512.cpp
      src/crypto/elliptic_common.cpp
+     src/crypto/pq.cpp
      src/crypto/elliptic_impl_priv.cpp
      src/crypto/elliptic_secp256k1.cpp
      src/crypto/rand.cpp
@@ -334,14 +391,21 @@ target_include_directories(fc
 
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/vendor/secp256k1-zkp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/crypto/pq
+    ${FC_PQ_VENDOR_DIR}/mldsa-native/mldsa
+    ${FC_PQ_VENDOR_DIR}/mlkem-native/mlkem
+    ${FC_PQ_VENDOR_DIR}/slhdsa-c
   )
+if( FC_PQ_DUAL_VERIFY )
+  target_compile_definitions( fc PRIVATE FC_PQ_DUAL_VERIFY=1 )
+endif()
 
 IF(NOT WIN32)
   set(LINK_USR_LOCAL_LIB -L/usr/local/lib)
 ENDIF()
 target_link_libraries( fc PUBLIC ${LINK_USR_LOCAL_LIB}  ${OPENSSL_LIBRARIES} ${ZLIB_LIBRARIES} ${Boost_LIBRARIES}
                                  ${PLATFORM_SPECIFIC_LIBS} ${RPCRT4} ${CMAKE_DL_LIBS} ${rt_library}
-                                 ${editline_libraries} secp256k1 ${CMAKE_REQUIRED_LIBRARIES} )
+                                 ${editline_libraries} secp256k1 fc_pq_vendor ${CMAKE_REQUIRED_LIBRARIES} )
 
 if(WIN32 AND MSVC)
     set_source_files_properties( src/network/http/websocket.cpp PROPERTIES COMPILE_FLAGS "/bigobj" )

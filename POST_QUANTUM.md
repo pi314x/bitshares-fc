@@ -21,6 +21,58 @@ AI-accelerated cryptanalysis.
 Excluded: SP 800-208 stateful schemes (LMS / XMSS), because reusing their state
 by accident breaks the key.
 
+## Implementation status (Phase 1, fc crypto layer)
+
+Status: **draft, needs review by two humans** (see `AGENTS.md`). Not used by any
+consensus code yet.
+
+Done:
+
+- `include/fc/crypto/pq.hpp`, `src/crypto/pq.cpp`: the `fc::pq` API.
+  - Schemes with stable ids: ML-DSA-65 (1), ML-DSA-87 (2), SLH-DSA-SHA2-128s (3),
+    SHA2-128f (4), SHA2-192s (5), SHAKE-256s (6).
+  - `private_key::generate / from_seed / sign` (hedged); the expanded key is wiped.
+  - `public_key::verify` with dual verification; `commitment()`.
+  - `derive_seed`, `recovery_commitment`, `canary_public_key`, `sha3_256`.
+  - `fc::raw` and variant serialization with exact size checks before allocation.
+  - `kem::` ML-KEM-1024: keygen, encapsulation with the FIPS 203 key check, decapsulation.
+- Vendored, pinned primary implementations (git submodules, unmodified):
+  - `vendor/mldsa-native` v2.1.0 (PQ Code Package, ML-DSA).
+  - `vendor/mlkem-native` v2.1.0 (PQ Code Package, ML-KEM).
+  - `vendor/slhdsa-c` commit `dbfe42e6` (PQ Code Package, SLH-DSA).
+  - Built as the static library `fc_pq_vendor`: portable C only, all symbols namespaced
+    (`fc_pq_*`), randomized APIs disabled so that all randomness comes from fc.
+- Second, independent verifier: **OpenSSL >= 3.5** (its own ML-DSA / SLH-DSA / ML-KEM
+  code). Consensus nodes must use the pinned release 3.5.10, linked statically and built
+  with `scripts/build-openssl-pq.sh`. CMake fails below 3.5 and warns for any other
+  version; `-DFC_PQ_REQUIRE_PINNED_OPENSSL=ON` turns the warning into an error.
+- Tests: `tests/crypto/pq_tests.cpp` (target `pq_test`, also in `all_tests`):
+  - NIST ACVP vectors (`tests/crypto/pq_vectors/`) for all six schemes and ML-KEM-1024.
+  - OpenSSL cross-checks: same keys from the same seed; OpenSSL signs and fc verifies;
+    ML-KEM encapsulation and decapsulation in both directions.
+  - Round trips, tampering, wrong scheme, malformed sizes, serialization, derivation,
+    canaries.
+
+Build:
+
+```
+scripts/build-openssl-pq.sh $HOME/deps/openssl-pq
+git submodule update --init --recursive
+cmake -DOPENSSL_ROOT_DIR=$HOME/deps/openssl-pq -DFC_PQ_REQUIRE_PINNED_OPENSSL=ON ..
+make fc pq_test && tests/pq_test
+```
+
+Still open in fc:
+
+- Hybrid KEM combiner (X25519 + ML-KEM-1024 [+ HQC] -> HKDF-SHA-512, SP 800-227) for memos
+  and P2P; HQC once NIST publishes the standard.
+- ECDSA canary keys via hash-to-curve.
+- Fuzz targets for the parsers; ASan / UBSan and cross-architecture CI.
+- Timing-leak tests; test of the dual-verify disagreement path with a fault-injection
+  build.
+- Argon2id wrapper (light profile); FN-DSA once FIPS 206 is final.
+- External audit before HF-PQ1.
+
 ## Planned work
 
 1. `include/fc/crypto/pq.hpp` + `src/crypto/pq_*.cpp`:
@@ -37,10 +89,10 @@ by accident breaks the key.
 2. Backends:
    - Primary (vendored, pinned): PQ Code Package `mldsa-native` / `mlkem-native`
      (formally verified core routines) and an SLH-DSA reference implementation.
-   - Secondary, for dual verification: a second, independent implementation, also vendored
-     and pinned (e.g. PQClean or libcrux).
-   - The system OpenSSL must **never** be used in consensus verification: version
-     differences could split the chain. OpenSSL >= 3.5 may be used by wallets and P2P.
+   - Secondary, for dual verification: OpenSSL >= 3.5, pinned to one release (3.5.10) and
+     linked statically. It is an independent code base from the PQ Code Package.
+   - Whatever OpenSSL version the system has installed must **never** be used for
+     consensus verification: version differences could split the chain.
    - Dual verification rule: valid only if both accept. A disagreement is treated as
      invalid and raises an alert; it never halts block production.
    - CMake: `FC_PQ_DUAL_VERIFY=ON` is required for consensus nodes.

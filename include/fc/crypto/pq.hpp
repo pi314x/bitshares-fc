@@ -1,0 +1,327 @@
+#pragma once
+/**
+ * @file pq.hpp
+ * Post-quantum cryptography for BitShares (see POST_QUANTUM.md and the core plan
+ * POST_QUANTUM_MIGRATION.md).
+ *
+ * - Signatures: ML-DSA (FIPS 204) and SLH-DSA (FIPS 205), pure variants with an
+ *   empty context string. The message is the 32-byte transaction digest.
+ * - Verification: by the vendored PQ Code Package implementation and, when built
+ *   with FC_PQ_DUAL_VERIFY (default), additionally by the pinned OpenSSL >= 3.5.
+ *   A signature is valid only if both accept it.
+ * - Key encapsulation: ML-KEM-1024 (FIPS 203).
+ *
+ * Status: draft implementation of Phase 1 (fc crypto layer). Not used by consensus
+ * code yet; requires human review before any hardfork code depends on it.
+ */
+#include <fc/container/zeroed_array.hpp>
+#include <fc/crypto/sha256.hpp>
+#include <fc/exception/exception.hpp>
+#include <fc/io/raw_fwd.hpp>
+#include <fc/io/varint.hpp>
+
+#include <array>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace fc { namespace pq {
+
+   /// Stable scheme ids. Values are part of the protocol and must never change.
+   enum class scheme : uint8_t {
+      unknown            = 0,
+      ml_dsa_65          = 1,
+      ml_dsa_87          = 2,
+      slh_dsa_sha2_128s  = 3,
+      slh_dsa_sha2_128f  = 4,
+      slh_dsa_sha2_192s  = 5,
+      slh_dsa_shake_256s = 6
+   };
+
+   /// Hardness-assumption family, used for the dual-family authority rule.
+   enum class family : uint8_t {
+      lattice    = 1,   ///< ML-DSA (module lattices)
+      hash_based = 2    ///< SLH-DSA (hash functions only)
+   };
+
+   struct scheme_info {
+      scheme      id;
+      const char* name;              ///< NIST / OpenSSL algorithm name, e.g. "ML-DSA-65"
+      family      fam;
+      uint32_t    public_key_size;
+      uint32_t    private_key_size;  ///< size of the expanded secret key used by the library
+      uint32_t    signature_size;
+   };
+
+   /// Throws fc::assert_exception for unknown or unsupported schemes.
+   const scheme_info&         get_scheme_info( scheme s );
+   bool                       is_supported( uint8_t scheme_id );
+   const std::vector<scheme>& supported_schemes();
+
+   /// First byte of a key commitment is commitment_prefix_base + scheme id. Compressed
+   /// secp256k1 keys start with 0x02 / 0x03, so the two can never be confused.
+   constexpr uint8_t commitment_prefix_base = 0x10;
+
+   using commitment_type          = zero_initialized_array<unsigned char, 33>;
+   using recovery_commitment_type = zero_initialized_array<unsigned char, 64>;
+   using seed_type                = fc::sha256;   ///< 32-byte key-generation seed
+
+   class signature
+   {
+      public:
+         signature() = default;
+         signature( scheme s, std::vector<char> data );   ///< checks the exact size
+
+         scheme                   get_scheme()const { return _scheme; }
+         const std::vector<char>& data()const       { return _data; }
+         bool                     valid()const      { return _scheme != scheme::unknown; }
+
+         friend bool operator==( const signature& a, const signature& b )
+         { return a._scheme == b._scheme && a._data == b._data; }
+      private:
+         scheme            _scheme = scheme::unknown;
+         std::vector<char> _data;
+   };
+
+   class public_key
+   {
+      public:
+         public_key() = default;
+         public_key( scheme s, std::vector<char> data );  ///< checks the exact size
+
+         scheme                   get_scheme()const { return _scheme; }
+         const std::vector<char>& data()const       { return _data; }
+         bool                     valid()const      { return _scheme != scheme::unknown; }
+
+         /// (commitment_prefix_base + scheme) || SHA3-256(public key)
+         commitment_type commitment()const;
+
+         /// Verifies a signature over a 32-byte digest (pure variant, empty context).
+         /// With FC_PQ_DUAL_VERIFY, both independent implementations must accept.
+         bool verify( const fc::sha256& digest, const signature& sig )const;
+
+         friend bool operator==( const public_key& a, const public_key& b )
+         { return a._scheme == b._scheme && a._data == b._data; }
+         friend bool operator!=( const public_key& a, const public_key& b ) { return !(a == b); }
+         friend bool operator<( const public_key& a, const public_key& b )
+         { return a._scheme != b._scheme ? a._scheme < b._scheme : a._data < b._data; }
+      private:
+         scheme            _scheme = scheme::unknown;
+         std::vector<char> _data;
+   };
+
+   /**
+    * A private key. Only the 32-byte seed is the long-term secret (wallets store the
+    * seed, not the expanded key). The expanded secret key is wiped on destruction.
+    */
+   class private_key
+   {
+      public:
+         private_key() = default;
+         ~private_key();
+         private_key( const private_key& o );
+         private_key( private_key&& o ) noexcept;
+         private_key& operator=( const private_key& o );
+         private_key& operator=( private_key&& o ) noexcept;
+
+         /// New key from the OpenSSL CSPRNG.
+         static private_key generate( scheme s );
+         /// Deterministic key from a 32-byte seed (FIPS 204 / 205 seed-based key generation).
+         static private_key from_seed( scheme s, const seed_type& seed );
+
+         scheme            get_scheme()const     { return _scheme; }
+         const seed_type&  get_seed()const       { return _seed; }
+         const public_key& get_public_key()const { return _public_key; }
+         bool              valid()const          { return _scheme != scheme::unknown; }
+
+         /// Hedged signature (fresh randomness mixed with the key) over a 32-byte digest.
+         signature sign( const fc::sha256& digest )const;
+      private:
+         void wipe();
+
+         scheme                     _scheme = scheme::unknown;
+         seed_type                  _seed;
+         std::vector<unsigned char> _secret;   ///< expanded secret key
+         public_key                 _public_key;
+   };
+
+   /**
+    * Wallet key derivation:
+    * HKDF-SHA-512( master_seed, "BTS-PQ/" || scheme name || "/" || role || "/" || index ).
+    * The master seed must have at least 32 bytes of entropy. The recovery seed must be
+    * generated independently and never derived from the master seed.
+    */
+   seed_type derive_seed( const std::vector<char>& master_seed, scheme s,
+                          const std::string& role, uint32_t index );
+
+   /// SHA-256(pk || salt) || SHA3-256(pk || salt), used for hidden recovery keys.
+   recovery_commitment_type recovery_commitment( const public_key& pk, const std::vector<char>& salt );
+
+   /**
+    * Canary public key with no known private key ("nothing up my sleeve"):
+    * SHAKE256( "BTS-PQ-CANARY/" || scheme name || "/" || published_seed ). Every byte
+    * string of the right length is a well-formed ML-DSA or SLH-DSA public key.
+    */
+   public_key canary_public_key( scheme s, const std::string& published_seed );
+
+   /// SHA3-256 (FIPS 202), as used for key commitments.
+   fc::sha256 sha3_256( const char* data, size_t size );
+
+   /// ML-KEM-1024 (FIPS 203).
+   namespace kem {
+      constexpr size_t public_key_size    = 1568;
+      constexpr size_t secret_key_size    = 3168;
+      constexpr size_t ciphertext_size    = 1568;
+      constexpr size_t shared_secret_size = 32;
+      constexpr size_t keygen_seed_size   = 64;   ///< d || z
+      constexpr size_t encaps_seed_size   = 32;   ///< m
+
+      struct encapsulation {
+         std::vector<char> ciphertext;
+         fc::sha256        shared_secret;
+      };
+
+      class private_key
+      {
+         public:
+            private_key() = default;
+            ~private_key();
+            private_key( const private_key& o ) = default;
+            private_key& operator=( const private_key& o ) = default;
+
+            static private_key generate();
+            static private_key from_seed( const std::array<unsigned char, keygen_seed_size>& seed );
+
+            const std::vector<char>& get_public_key()const { return _public_key; }
+            bool                     valid()const          { return !_secret.empty(); }
+
+            /// Implicit rejection per FIPS 203: an invalid ciphertext yields a
+            /// pseudorandom shared secret, not an error.
+            fc::sha256 decapsulate( const std::vector<char>& ciphertext )const;
+         private:
+            std::vector<unsigned char> _secret;
+            std::vector<char>          _public_key;
+      };
+
+      /// Checks the public key (FIPS 203 input validation) and encapsulates.
+      encapsulation encapsulate( const std::vector<char>& public_key );
+   }
+
+   /// Low-level entry points with explicit context and randomness, for test vectors.
+   namespace detail {
+      void mldsa_keygen_internal( scheme s, const unsigned char xi[32],
+                                  std::vector<unsigned char>& pk, std::vector<unsigned char>& sk );
+      void slhdsa_keygen_internal( scheme s, const std::vector<unsigned char>& sk_seed,
+                                   const std::vector<unsigned char>& sk_prf,
+                                   const std::vector<unsigned char>& pk_seed,
+                                   std::vector<unsigned char>& pk, std::vector<unsigned char>& sk );
+      /// rnd == nullptr selects the deterministic variant. rnd has 32 bytes (ML-DSA)
+      /// or n bytes (SLH-DSA).
+      std::vector<unsigned char> primary_sign( scheme s, const std::vector<unsigned char>& sk,
+                                               const std::vector<unsigned char>& msg,
+                                               const std::vector<unsigned char>& ctx,
+                                               const unsigned char* rnd );
+      bool primary_verify( scheme s, const unsigned char* pk, size_t pk_size,
+                           const unsigned char* msg, size_t msg_size,
+                           const unsigned char* ctx, size_t ctx_size,
+                           const unsigned char* sig, size_t sig_size );
+      bool openssl_verify( scheme s, const unsigned char* pk, size_t pk_size,
+                           const unsigned char* msg, size_t msg_size,
+                           const unsigned char* ctx, size_t ctx_size,
+                           const unsigned char* sig, size_t sig_size );
+      void mlkem_keygen_derand( const unsigned char seed[64],
+                                std::vector<unsigned char>& pk, std::vector<unsigned char>& sk );
+      void mlkem_encaps_derand( const std::vector<unsigned char>& pk, const unsigned char m[32],
+                                std::vector<unsigned char>& ct, std::vector<unsigned char>& ss );
+      void mlkem_decaps( const std::vector<unsigned char>& sk, const std::vector<unsigned char>& ct,
+                         std::vector<unsigned char>& ss );
+      /// FIPS 203 input checks (section 7.2 / 7.3).
+      bool mlkem_check_public_key( const std::vector<unsigned char>& pk );
+      bool mlkem_check_secret_key( const std::vector<unsigned char>& sk );
+   }
+
+} } // fc::pq
+
+namespace fc {
+   void to_variant( const pq::public_key& var, variant& vo, uint32_t max_depth );
+   void from_variant( const variant& var, pq::public_key& vo, uint32_t max_depth );
+   void to_variant( const pq::signature& var, variant& vo, uint32_t max_depth );
+   void from_variant( const variant& var, pq::signature& vo, uint32_t max_depth );
+
+   namespace raw {
+      namespace detail {
+         /// Writes scheme id, length and data.
+         template<typename Stream>
+         void pack_pq( Stream& s, fc::pq::scheme sch, const std::vector<char>& data )
+         {
+            const uint8_t id = static_cast<uint8_t>( sch );
+            s.write( reinterpret_cast<const char*>( &id ), 1 );
+            fc::raw::pack( s, fc::unsigned_int( static_cast<uint32_t>( data.size() ) ) );
+            if( !data.empty() )
+               s.write( data.data(), data.size() );
+         }
+
+         /// Reads scheme id, length and data. The length must equal the scheme's fixed
+         /// size and is checked *before* any memory is allocated.
+         template<typename Stream>
+         void unpack_pq( Stream& s, fc::pq::scheme& sch, std::vector<char>& data, bool is_signature )
+         {
+            uint8_t id = 0;
+            s.read( reinterpret_cast<char*>( &id ), 1 );
+            FC_ASSERT( fc::pq::is_supported( id ), "Unsupported post-quantum scheme ${id}", ("id",id) );
+            sch = static_cast<fc::pq::scheme>( id );
+            const auto& info = fc::pq::get_scheme_info( sch );
+            const uint32_t expected = is_signature ? info.signature_size : info.public_key_size;
+            fc::unsigned_int len;
+            fc::raw::unpack( s, len );
+            FC_ASSERT( len.value == expected, "Invalid length ${l} for ${n}, expected ${e}",
+                       ("l",len.value)("n",info.name)("e",expected) );
+            data.resize( expected );
+            s.read( data.data(), expected );
+         }
+      }
+
+      template<typename Stream>
+      void pack( Stream& s, const fc::pq::public_key& pk, uint32_t _max_depth )
+      {
+         FC_ASSERT( _max_depth > 0 );
+         FC_ASSERT( pk.valid(), "Cannot serialize an empty post-quantum public key" );
+         detail::pack_pq( s, pk.get_scheme(), pk.data() );
+      }
+
+      template<typename Stream>
+      void unpack( Stream& s, fc::pq::public_key& pk, uint32_t _max_depth )
+      {
+         FC_ASSERT( _max_depth > 0 );
+         fc::pq::scheme sch;
+         std::vector<char> data;
+         detail::unpack_pq( s, sch, data, false );
+         pk = fc::pq::public_key( sch, std::move( data ) );
+      }
+
+      template<typename Stream>
+      void pack( Stream& s, const fc::pq::signature& sig, uint32_t _max_depth )
+      {
+         FC_ASSERT( _max_depth > 0 );
+         FC_ASSERT( sig.valid(), "Cannot serialize an empty post-quantum signature" );
+         detail::pack_pq( s, sig.get_scheme(), sig.data() );
+      }
+
+      template<typename Stream>
+      void unpack( Stream& s, fc::pq::signature& sig, uint32_t _max_depth )
+      {
+         FC_ASSERT( _max_depth > 0 );
+         fc::pq::scheme sch;
+         std::vector<char> data;
+         detail::unpack_pq( s, sch, data, true );
+         sig = fc::pq::signature( sch, std::move( data ) );
+      }
+   }
+}
+
+#include <fc/reflect/reflect.hpp>
+FC_REFLECT_ENUM( fc::pq::scheme, (unknown)(ml_dsa_65)(ml_dsa_87)(slh_dsa_sha2_128s)(slh_dsa_sha2_128f)
+                                 (slh_dsa_sha2_192s)(slh_dsa_shake_256s) )
+FC_REFLECT_ENUM( fc::pq::family, (lattice)(hash_based) )
+FC_REFLECT_TYPENAME( fc::pq::public_key )
+FC_REFLECT_TYPENAME( fc::pq::signature )

@@ -10,3 +10,12 @@
 [submodule "vendor/editline"]
     path = vendor/editline
     url = https://github.com/troglobit/editline.git
+[submodule "vendor/mldsa-native"]
+	path = vendor/mldsa-native
+	url = https://github.com/pq-code-package/mldsa-native.git
+[submodule "vendor/mlkem-native"]
+	path = vendor/mlkem-native
+	url = https://github.com/pq-code-package/mlkem-native.git
+[submodule "vendor/slhdsa-c"]
+	path = vendor/slhdsa-c
+	url = https://github.com/pq-code-package/slhdsa-c.git
