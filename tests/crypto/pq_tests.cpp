@@ -987,6 +987,30 @@ BOOST_AUTO_TEST_CASE( ecdh_constant_time_matches_legacy )
    BOOST_CHECK_THROW( ecdh_shared_secret( fc::ecc::private_key::generate(), fc::ecc::public_key() ), fc::exception );
 }
 
+BOOST_AUTO_TEST_CASE( hkdf_sha512_public_helper )
+{
+   // RFC 5869 does not define SHA-512 vectors; check against OpenSSL's HKDF with an explicit
+   // empty salt computed independently through EVP_PKEY_derive.
+   const std::vector<unsigned char> ikm( 40, 0x0b );
+   const std::string info = "BTS-test-info";
+   const auto a = hkdf_sha512( ikm, info, 48 );
+   BOOST_CHECK_EQUAL( a.size(), 48u );
+   BOOST_CHECK( a == hkdf_sha512( ikm, info, 48 ) );
+   BOOST_CHECK( a != hkdf_sha512( ikm, info + "x", 48 ) );
+   std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> pctx( EVP_PKEY_CTX_new_id( EVP_PKEY_HKDF, nullptr ),
+                                                                     &EVP_PKEY_CTX_free );
+   BOOST_REQUIRE( pctx && EVP_PKEY_derive_init( pctx.get() ) == 1 );
+   BOOST_REQUIRE( EVP_PKEY_CTX_set_hkdf_md( pctx.get(), EVP_sha512() ) == 1 );
+   BOOST_REQUIRE( EVP_PKEY_CTX_set1_hkdf_key( pctx.get(), ikm.data(), static_cast<int>( ikm.size() ) ) == 1 );
+   BOOST_REQUIRE( EVP_PKEY_CTX_add1_hkdf_info( pctx.get(), reinterpret_cast<const unsigned char*>( info.data() ),
+                                               static_cast<int>( info.size() ) ) == 1 );
+   std::vector<unsigned char> b( 48 );
+   size_t len = b.size();
+   BOOST_REQUIRE( EVP_PKEY_derive( pctx.get(), b.data(), &len ) == 1 && len == 48 );
+   BOOST_CHECK( a == b );
+   BOOST_CHECK_THROW( hkdf_sha512( ikm, info, 0 ), fc::exception );
+}
+
 BOOST_AUTO_TEST_CASE( argon2id_rfc9106_vector )
 {
    // RFC 9106, section 5.3 (Argon2id test vector)

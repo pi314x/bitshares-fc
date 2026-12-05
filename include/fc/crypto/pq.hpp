@@ -180,6 +180,11 @@ namespace fc { namespace pq {
    /// SHA3-256 (FIPS 202), as used for key commitments.
    fc::sha256 sha3_256( const char* data, size_t size );
 
+   /// HKDF-SHA-512 (RFC 5869, SP 800-56C) with an empty salt, for key schedules built on
+   /// fc::pq (e.g. the P2P hybrid handshake). out_len <= 255 * 64.
+   std::vector<unsigned char> hkdf_sha512( const std::vector<unsigned char>& ikm, const std::string& info,
+                                           size_t out_len );
+
    /**
     * Constant-time secp256k1 ECDH, returning SHA-512(x), the value fc's ECDH has always
     * returned. fc::ecc::private_key::get_shared_secret (memos, P2P sockets) uses this

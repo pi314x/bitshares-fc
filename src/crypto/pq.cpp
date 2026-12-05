@@ -190,6 +190,12 @@ fc::sha256 sha3_256( const char* data, size_t size )
    return result;
 }
 
+std::vector<unsigned char> hkdf_sha512( const std::vector<unsigned char>& ikm, const std::string& info, size_t out_len )
+{
+   FC_ASSERT( out_len > 0 && out_len <= 255 * 64, "Invalid HKDF output length" );
+   return hkdf_sha512( ikm.data(), ikm.size(), info, out_len );
+}
+
 // ---------------------------------------------------------------------------------------
 // detail: primary implementations
 // ---------------------------------------------------------------------------------------
