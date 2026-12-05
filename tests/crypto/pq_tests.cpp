@@ -961,13 +961,24 @@ BOOST_AUTO_TEST_CASE( hybrid_key_derivation_and_serialization )
 // ---------------------------------------------------------------------------------------
 BOOST_AUTO_TEST_CASE( ecdh_constant_time_matches_legacy )
 {
-   for( int i = 0; i < 20; ++i )
+   for( int i = 0; i < 500; ++i )
    {
       const auto a = fc::ecc::private_key::generate();
       const auto b = fc::ecc::private_key::generate();
       const auto ss = ecdh_shared_secret( a, b.get_public_key() );
-      BOOST_CHECK( ss == a.get_shared_secret( b.get_public_key() ) );   // same value as the legacy function
+      // Same value as the former variable-time implementation, so memos and P2P sessions
+      // stay compatible with older nodes and wallets.
+      BOOST_CHECK( ss == detail::ecdh_shared_secret_vartime_reference( a, b.get_public_key() ) );
+      BOOST_CHECK( ss == a.get_shared_secret( b.get_public_key() ) );
       BOOST_CHECK( ss == ecdh_shared_secret( b, a.get_public_key() ) );
+   }
+   // Fixed known answer (computed with the former implementation): keys from fixed seeds.
+   {
+      const auto a = fc::ecc::private_key::regenerate( fc::sha256::hash( std::string( "ecdh-kat-a" ) ) );
+      const auto b = fc::ecc::private_key::regenerate( fc::sha256::hash( std::string( "ecdh-kat-b" ) ) );
+      BOOST_CHECK_EQUAL( a.get_shared_secret( b.get_public_key() ).str(),
+                         "8eaa588a92cc19ce734fbe9773382dc3b8baae15be9f8de5ad8e0021de5cf0bd"
+                         "0f6358830acc8b7f51d20bcaa16d9b1428b69514ead943b3cbc6d5de8905f7ec" );
    }
    fc::ecc::public_key_data bad;
    bad[0] = 0x02;

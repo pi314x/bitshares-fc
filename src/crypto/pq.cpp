@@ -601,6 +601,21 @@ fc::sha512 ecdh_shared_secret( const fc::ecc::private_key& own, const fc::ecc::p
    return result;
 }
 
+namespace detail {
+fc::sha512 ecdh_shared_secret_vartime_reference( const fc::ecc::private_key& own, const fc::ecc::public_key& peer )
+{
+   FC_ASSERT( peer.valid(), "Empty ECDH peer key" );
+   fc::ecc::public_key_data pub = peer.serialize();
+   fc::sha256 secret = own.get_secret();
+   const int ok = secp256k1_ec_pubkey_tweak_mul( fc::ecc::detail::_get_context(), pub.data(),
+                                                 static_cast<int>( pub.size() ),
+                                                 reinterpret_cast<const unsigned char*>( secret.data() ) );
+   OPENSSL_cleanse( secret.data(), secret.data_size() );
+   FC_ASSERT( ok == 1, "ECDH failed" );
+   return fc::sha512::hash( reinterpret_cast<const char*>( pub.data() ) + 1, pub.size() - 1 );
+}
+} // namespace detail
+
 double estimate_password_entropy_bits( const std::string& password )
 {
    bool lower = false, upper = false, digit = false, symbol = false, other = false;

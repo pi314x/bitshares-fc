@@ -181,10 +181,11 @@ namespace fc { namespace pq {
    fc::sha256 sha3_256( const char* data, size_t size );
 
    /**
-    * Constant-time secp256k1 ECDH, returning SHA-512(x) exactly like
-    * fc::ecc::private_key::get_shared_secret. The legacy function multiplies with the
-    * variable-time secp256k1_ecmult (timing depends on the secret scalar); this one uses
-    * OpenSSL's constant-time Montgomery ladder. Throws for an invalid peer key.
+    * Constant-time secp256k1 ECDH, returning SHA-512(x), the value fc's ECDH has always
+    * returned. fc::ecc::private_key::get_shared_secret (memos, P2P sockets) uses this
+    * function; it used to multiply with the variable-time secp256k1_ecmult, whose timing
+    * depends on the secret scalar. This one uses OpenSSL's constant-time Montgomery ladder.
+    * Throws for an invalid peer key.
     */
    fc::sha512 ecdh_shared_secret( const fc::ecc::private_key& own, const fc::ecc::public_key& peer );
 
@@ -361,6 +362,11 @@ namespace fc { namespace pq {
 
    /// Low-level entry points with explicit context and randomness, for test vectors.
    namespace detail {
+      /// The former, VARIABLE-TIME secp256k1 ECDH (secp256k1_ec_pubkey_tweak_mul). Tests only:
+      /// reference value for compatibility checks and positive control of the timing test.
+      /// fc::ecc::private_key::get_shared_secret now uses ecdh_shared_secret.
+      fc::sha512 ecdh_shared_secret_vartime_reference( const fc::ecc::private_key& own,
+                                                       const fc::ecc::public_key& peer );
       void mldsa_keygen_internal( scheme s, const unsigned char xi[32],
                                   std::vector<unsigned char>& pk, std::vector<unsigned char>& sk );
       void slhdsa_keygen_internal( scheme s, const std::vector<unsigned char>& sk_seed,

@@ -18,7 +18,8 @@
  *        for SHAKE-256 and memcpy, which have no data-dependent code at all.
  * Exit code 1 if an operation that must be constant time shows |t| > 10.
  *
- * Positive control: the legacy fc::ecc ECDH multiplies with the variable-time
+ * Positive control: the former fc::ecc ECDH (now kept only as
+ * detail::ecdh_shared_secret_vartime_reference) multiplies with the variable-time
  * secp256k1_ecmult and is expected to leak; if it does not, the measurement is not sensitive
  * enough on this machine and the result is reported as inconclusive (exit code 2).
  *
@@ -379,9 +380,14 @@ int main( int argc, char** argv )
    leak |= measure( "ECDH (OpenSSL ladder, used by hybrid KEM)", samples, prep,
       [&]( size_t i ) { volatile auto ss = ecdh_shared_secret( scalars[i], peer ); (void)ss; } ) > threshold;
 
-   // Positive control: legacy variable-time ECDH. Expected to leak.
-   const double control = measure( "control: legacy fc::ecc ECDH (variable time)", samples, prep,
-      [&]( size_t i ) { volatile auto ss = scalars[i].get_shared_secret( peer ); (void)ss; } );
+   // fc::ecc::private_key::get_shared_secret (legacy memos, P2P sockets) must be constant
+   // time as well; it now uses the same ladder.
+   leak |= measure( "fc::ecc get_shared_secret (memos, P2P)", samples, prep,
+      [&]( size_t i ) { volatile auto ss = scalars[i].get_shared_secret( peer ); (void)ss; } ) > threshold;
+
+   // Positive control: the former variable-time ECDH. Expected to leak.
+   const double control = measure( "control: former fc::ecc ECDH (variable time)", samples, prep,
+      [&]( size_t i ) { volatile auto ss = detail::ecdh_shared_secret_vartime_reference( scalars[i], peer ); (void)ss; } );
 
    if( leak )
    {

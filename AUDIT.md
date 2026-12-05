@@ -70,9 +70,11 @@ Out of scope: bitshares-core consensus rules (separate audits per hardfork), wal
 
 - `fc::unsigned_int` accepts overlong varints (found by fuzzing). PQ types use a strict
   reader; legacy types are unchanged because historical data depends on them.
-- The legacy `fc::ecc::private_key::get_shared_secret` (memo ECDH today) uses the
-  variable-time `secp256k1_ecmult` with the secret scalar; the timing test detects it
-  (positive control). The hybrid KEM uses the constant-time `ecdh_shared_secret` instead.
+- `fc::ecc::private_key::get_shared_secret` (legacy memo ECDH, P2P sockets) used the
+  variable-time `secp256k1_ecmult` with the secret scalar (detected by the timing test).
+  Fixed: it now calls the constant-time `ecdh_shared_secret`, which returns the same value
+  (checked against the former routine for 500 random key pairs and a fixed known answer), so
+  old memos, wallets and peers stay compatible. The timing test gates it.
 - HQC is reserved but not implemented (no NIST draft yet).
 - The ML-KEM timing test varies only the implicit-rejection secret z; varying the seed d
   also varies the public rho, whose rejection sampling legitimately takes variable time.

@@ -40,9 +40,11 @@ Done:
   - `verifier_disagreement_count()`: number of dual-verification disagreements; node
     operators must alert on any non-zero value.
   - `ecdh_shared_secret`: constant-time secp256k1 ECDH via OpenSSL (Montgomery ladder),
-    same output as the legacy `get_shared_secret`, which uses the variable-time
-    `secp256k1_ecmult` and leaks timing (measured; see below). The hybrid KEM uses the
-    constant-time version.
+    output SHA-512(x) as fc's ECDH has always returned. `fc::ecc::private_key::get_shared_secret`
+    (legacy memos, P2P sockets, wallets) now uses it; its former implementation multiplied
+    with the variable-time `secp256k1_ecmult` and leaked timing (measured). The old routine
+    remains only as `detail::ecdh_shared_secret_vartime_reference`, for the compatibility
+    test (500 random pairs and a fixed known answer) and as the timing test's positive control.
   - `light_profile_master_seed`: Argon2id (RFC 9106, OpenSSL) with minimums of 256 MiB and
     t = 3 and an 80-bit password entropy floor, salt `"BTS-PQ-LIGHT/v1/" || account`.
   - `fc::raw` and variant serialization with exact size checks before allocation. PQ wire
@@ -88,7 +90,7 @@ Assurance builds (none of them is for a node; all are refused together with
 | `FC_BUILD_FUZZERS=ON` (Clang) | libFuzzer targets in `tests/fuzz/`: all deserializers, variant parsing, hybrid `open`, and **differential** targets that abort if the vendored code and OpenSSL disagree on a signature verification or an ML-KEM decapsulation | `tests/fuzz_<name> -max_total_time=300 <corpus dir>` |
 | `FC_PQ_CT_TESTING=ON` | Constant time: secret inputs are marked undefined for valgrind, which reports any branch or memory access that depends on them (ML-DSA keygen/sign, SLH-DSA keygen/sign, ML-KEM keygen/encaps/decaps incl. implicit rejection) | `valgrind --error-exitcode=1 tests/pq_ct_test` |
 | `FC_PQ_FAULT_INJECTION=ON` | The dual-verification rule: forcing either verifier to the wrong answer makes the signature invalid and is counted | `tests/pq_fault_test` |
-| (normal build) | Statistical timing test (dudect method, Welch t-test, \|t\| > 10 = leak) for ML-KEM decapsulation (valid vs invalid ciphertext; fixed vs random z), SLH-DSA signing and ECDH, with the legacy variable-time ECDH as positive control | `tests/pq_timing_test 20000` |
+| (normal build) | Statistical timing test (dudect method, Welch t-test, \|t\| > 10 = leak) for ML-KEM decapsulation (valid vs invalid ciphertext; fixed vs random z), SLH-DSA signing (report only) and ECDH (hybrid KEM and `get_shared_secret`), with the former variable-time ECDH as positive control | `tests/pq_timing_test 20000` |
 | (normal build, ARM64) | Cross-architecture determinism: a pinned digest over all deterministic outputs must be identical on x86-64 and ARM64 | `tests/pq_test` |
 
 Measured locally (x86-64, 8000 samples per class): all constant-time targets |t| < 7; the

@@ -3,6 +3,7 @@
 #include <fc/crypto/base58.hpp>
 #include <fc/crypto/hmac.hpp>
 #include <fc/crypto/openssl.hpp>
+#include <fc/crypto/pq.hpp>
 #include <fc/crypto/sha512.hpp>
 
 #include <fc/fwd_impl.hpp>
@@ -67,10 +68,8 @@ namespace fc { namespace ecc {
     {
       FC_ASSERT( my->_key != empty_priv );
       FC_ASSERT( other.my->_key != empty_pub );
-      public_key_data pub(other.my->_key);
-      FC_ASSERT( secp256k1_ec_pubkey_tweak_mul( detail::_get_context(), pub.data(), pub.size(),
-                                                (unsigned char*) my->_key.data() ) );
-      return fc::sha512::hash( (char*) pub.data() + 1, pub.size() - 1 );
+      // Same value as before (SHA-512 of the x-coordinate), computed in constant time.
+      return fc::pq::ecdh_shared_secret( *this, other );
     }
 
 
