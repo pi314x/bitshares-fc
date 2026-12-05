@@ -224,6 +224,26 @@ namespace {
                [&]( size_t i ) { auto sig = detail::primary_sign( scheme::slh_dsa_sha2_128f, sks[i], msg, {}, nullptr ); (void)sig; } );
          }
       }
+      // secp256k1 ECDH through OpenSSL (hybrid KEM component).
+      {
+         const auto peer = fc::ecc::private_key::generate().get_public_key();
+         std::vector<fc::ecc::private_key> scalars( 2 * samples );
+         const auto sa = fc::ecc::private_key::generate().get_secret();
+         const auto sb = fc::ecc::private_key::generate().get_secret();
+         for( int m = 0; m < 3; ++m )
+         {
+            std::snprintf( label, sizeof( label ), "ECDH: %s", names[m] );
+            measure( label, samples,
+               [&]( size_t i, int c ) {
+                  fc::sha256 k;
+                  if( m == random_random || ( m == fixed_random && c ) )
+                     k = fc::ecc::private_key::generate().get_secret();
+                  else
+                     k = c ? sb : sa;
+                  scalars[i] = fc::ecc::private_key::regenerate( k ); },
+               [&]( size_t i ) { volatile auto ss = ecdh_shared_secret( scalars[i], peer ); (void)ss; } );
+         }
+      }
       std::printf( "RESULT: ablation finished (diagnostic, no verdict)\n" );
       return 0;
    }
