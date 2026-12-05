@@ -93,9 +93,19 @@ jobs:
         make -j 2 -C _build pq_timing_test
     - name: Run (exit 1 = leak, exit 2 = inconclusive on a noisy runner)
       run: |
+        # A real timing leak grows with the number of samples (|t| ~ sqrt(n)); noise on a
+        # shared runner does not. A first result above the threshold is therefore confirmed
+        # with a fresh run and 4x the samples, and only a reproduced leak fails the job.
+        # Both runs are reported in the job summary.
         set +e
         _build/tests/pq_timing_test 20000 | tee timing.txt
         rc=${PIPESTATUS[0]}
-        cat timing.txt >> "$GITHUB_STEP_SUMMARY"
+        { echo '### Run 1 (20000 samples per class)'; echo '```'; cat timing.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+        if [ "$rc" = 1 ]; then
+          echo "::warning::timing test above threshold, confirming with 4x samples"
+          _build/tests/pq_timing_test $(( 20000 * 4 )) | tee timing2.txt
+          rc=${PIPESTATUS[0]}
+          { echo '### Confirmation run (20000 x 4 samples per class)'; echo '```'; cat timing2.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+        fi
         if [ "$rc" = 2 ]; then echo "::warning::timing test inconclusive (positive control not detected)"; exit 0; fi
         exit "$rc"
