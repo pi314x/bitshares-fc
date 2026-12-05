@@ -35,6 +35,10 @@ namespace fc {
    namespace ip { class endpoint; }
 
    namespace ecc { class public_key; class private_key; }
+   namespace pq {
+      class public_key; class signature;
+      namespace hybrid { struct public_key; struct component_ciphertext; struct sealed_message; }
+   }
 
    namespace raw {
     template<typename T>
@@ -105,6 +109,18 @@ namespace fc {
     template<typename Stream> void pack( Stream& s, const fc::ecc::public_key&, uint32_t _max_depth=FC_PACK_MAX_DEPTH );
     template<typename Stream> void unpack( Stream& s, fc::ecc::private_key&, uint32_t _max_depth=FC_PACK_MAX_DEPTH );
     template<typename Stream> void pack( Stream& s, const fc::ecc::private_key&, uint32_t _max_depth=FC_PACK_MAX_DEPTH );
+    // Post-quantum types (defined in fc/crypto/pq.hpp). Declared here so that the generic
+    // pack/unpack templates find them regardless of the order in which headers are included.
+    template<typename Stream> void unpack( Stream& s, fc::pq::public_key&, uint32_t _max_depth=FC_PACK_MAX_DEPTH );
+    template<typename Stream> void pack( Stream& s, const fc::pq::public_key&, uint32_t _max_depth=FC_PACK_MAX_DEPTH );
+    template<typename Stream> void unpack( Stream& s, fc::pq::signature&, uint32_t _max_depth=FC_PACK_MAX_DEPTH );
+    template<typename Stream> void pack( Stream& s, const fc::pq::signature&, uint32_t _max_depth=FC_PACK_MAX_DEPTH );
+    template<typename Stream> void unpack( Stream& s, fc::pq::hybrid::public_key&, uint32_t _max_depth=FC_PACK_MAX_DEPTH );
+    template<typename Stream> void pack( Stream& s, const fc::pq::hybrid::public_key&, uint32_t _max_depth=FC_PACK_MAX_DEPTH );
+    template<typename Stream> void unpack( Stream& s, fc::pq::hybrid::component_ciphertext&, uint32_t _max_depth=FC_PACK_MAX_DEPTH );
+    template<typename Stream> void pack( Stream& s, const fc::pq::hybrid::component_ciphertext&, uint32_t _max_depth=FC_PACK_MAX_DEPTH );
+    template<typename Stream> void unpack( Stream& s, fc::pq::hybrid::sealed_message&, uint32_t _max_depth=FC_PACK_MAX_DEPTH );
+    template<typename Stream> void pack( Stream& s, const fc::pq::hybrid::sealed_message&, uint32_t _max_depth=FC_PACK_MAX_DEPTH );
 
     template<typename Stream> inline void unpack( Stream& s, fc::sha224&, uint32_t _max_depth=FC_PACK_MAX_DEPTH );
     template<typename Stream> inline void pack( Stream& s, const fc::sha224&, uint32_t _max_depth=FC_PACK_MAX_DEPTH );

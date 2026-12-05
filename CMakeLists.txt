@@ -440,6 +440,14 @@ endif()
 IF(NOT WIN32)
   set(LINK_USR_LOCAL_LIB -L/usr/local/lib)
 ENDIF()
+# The pinned OpenSSL is linked statically. Without this, an executable re-exports its
+# libcrypto / libssl symbols, and shared libraries that bring the system OpenSSL (e.g.
+# libcurl) would be bound to the static copy instead: two OpenSSL versions mixed in one
+# process. --exclude-libs keeps the static copy private to fc (GNU ld, gold and lld).
+if( OPENSSL_CRYPTO_LIBRARY MATCHES "\\.a$" AND CMAKE_SYSTEM_NAME STREQUAL "Linux" )
+  target_link_options( fc INTERFACE "LINKER:--exclude-libs,libcrypto.a:libssl.a" )
+endif()
+
 target_link_libraries( fc PUBLIC ${LINK_USR_LOCAL_LIB}  ${OPENSSL_LIBRARIES} ${ZLIB_LIBRARIES} ${Boost_LIBRARIES}
                                  ${PLATFORM_SPECIFIC_LIBS} ${RPCRT4} ${CMAKE_DL_LIBS} ${rt_library}
                                  ${editline_libraries} secp256k1 fc_pq_vendor ${CMAKE_REQUIRED_LIBRARIES} )

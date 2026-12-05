@@ -92,9 +92,17 @@ Assurance builds (none of them is for a node; all are refused together with
 | (normal build, ARM64) | Cross-architecture determinism: a pinned digest over all deterministic outputs must be identical on x86-64 and ARM64 | `tests/pq_test` |
 
 Measured locally (x86-64, 8000 samples per class): all constant-time targets |t| < 7; the
-legacy ECDH control |t| = 52–70. CI runs the timing test nightly on x86-64 and ARM64
-(`pq-nightly.yml`), together with 30 minutes of fuzzing per target on a persistent,
-minimised corpus. The audit package is in `AUDIT.md`.
+legacy ECDH control |t| = 52–70. CI runs a short timing test (8000 samples per class) on
+every push on x86-64 and ARM64 runners (`pq-assurance.yml`, results in the job summary), and
+a longer one nightly (`pq-nightly.yml`), together with 30 minutes of fuzzing per target on a
+persistent, minimised corpus. The nightly workflow runs only from the default branch. The
+audit package is in `AUDIT.md`.
+
+Linking: on Linux, fc links the static OpenSSL with `--exclude-libs,libcrypto.a:libssl.a`, so
+executables do not re-export its symbols. Otherwise shared libraries that bring the system
+OpenSSL (for example libcurl in bitshares-core) would be bound to the static copy, mixing two
+OpenSSL versions in one process. `pq.hpp`'s serializers are forward-declared in
+`fc/io/raw_fwd.hpp`, so `fc::raw::pack` / `unpack` find them whatever the include order.
 
 The constant-time check does not see variable-latency instructions (such as division on
 some CPUs) without a patched valgrind, and it does not cover OpenSSL's own code.

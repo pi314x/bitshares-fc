@@ -78,6 +78,13 @@ Out of scope: bitshares-core consensus rules (separate audits per hardfork), wal
   also varies the public rho, whose rejection sampling legitimately takes variable time.
 - Fuzzing so far: CI minutes per target plus a nightly 30-minute run per target; no
   OSS-Fuzz integration.
+- Static OpenSSL symbols were re-exported by executables, so shared libraries that load the
+  system OpenSSL (libcurl in bitshares-core) could be bound to the static copy. Fixed on
+  Linux with `--exclude-libs,libcrypto.a:libssl.a`; macOS and Windows builds still need a
+  review of the same question.
+- The PQ serializers were found by `fc::raw::pack` / `unpack` only if `pq.hpp` was included
+  before `fc/io/raw.hpp` (otherwise a compile error, never a silent fallback). Fixed by
+  forward declarations in `fc/io/raw_fwd.hpp`.
 
 ## 5. Build and test
 

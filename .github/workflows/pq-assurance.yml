@@ -148,3 +148,32 @@ jobs:
     - name: System OpenSSL < 3.5 is refused
       run: |
         if cmake -S . -B _old; then echo "OpenSSL < 3.5 was accepted"; exit 1; fi
+
+  timing:
+    # Short version of the nightly timing test, so that every push gets measurements on
+    # real GitHub runner hardware for both architectures (the nightly run uses more samples).
+    name: Timing-leak test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-24.04, ubuntu-24.04-arm ]
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: recursive
+    - name: Install dependencies
+      run: sudo apt-get update && sudo apt-get install -y $DEPS
+    - uses: ./.github/actions/openssl-pq
+    - name: Build
+      run: |
+        cmake -S . -B _build -D CMAKE_BUILD_TYPE=Release -D OPENSSL_ROOT_DIR="$OPENSSL_PQ_ROOT"
+        make -j 4 -C _build pq_timing_test
+    - name: Run (exit 1 = leak, exit 2 = inconclusive on a noisy runner)
+      run: |
+        set +e
+        _build/tests/pq_timing_test 8000 | tee timing.txt
+        rc=${PIPESTATUS[0]}
+        { echo '```'; cat timing.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+        if [ "$rc" = 2 ]; then echo "::warning::timing test inconclusive (positive control not detected)"; exit 0; fi
+        exit "$rc"
