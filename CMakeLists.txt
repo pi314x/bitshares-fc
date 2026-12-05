@@ -174,6 +174,20 @@ IF( LIBCXX_HAVE_CXX_ATOMICS_WITH_LIB )
 ENDIF( LIBCXX_HAVE_CXX_ATOMICS_WITH_LIB )
 
 find_package(OpenSSL REQUIRED)
+# CMake < 3.18 cannot parse the version header of OpenSSL 3.x and leaves OPENSSL_VERSION
+# empty (e.g. Ubuntu 20.04's CMake 3.16). Read it from opensslv.h in that case.
+if( NOT OPENSSL_VERSION AND EXISTS "${OPENSSL_INCLUDE_DIR}/openssl/opensslv.h" )
+  file( STRINGS "${OPENSSL_INCLUDE_DIR}/openssl/opensslv.h" _fc_ossl_ver
+        REGEX "^# *define +OPENSSL_VERSION_(MAJOR|MINOR|PATCH) +[0-9]+" )
+  foreach( _part MAJOR MINOR PATCH )
+    string( REGEX MATCH "OPENSSL_VERSION_${_part} +([0-9]+)" _m "${_fc_ossl_ver}" )
+    set( _fc_ossl_${_part} "${CMAKE_MATCH_1}" )
+  endforeach()
+  if( NOT "${_fc_ossl_MAJOR}" STREQUAL "" )
+    set( OPENSSL_VERSION "${_fc_ossl_MAJOR}.${_fc_ossl_MINOR}.${_fc_ossl_PATCH}" )
+    message( STATUS "OpenSSL version read from opensslv.h: ${OPENSSL_VERSION}" )
+  endif()
+endif()
 
 # Post-quantum cryptography (fc::pq), see POST_QUANTUM.md.
 # - Primary implementations: vendored PQ Code Package libraries at pinned versions
