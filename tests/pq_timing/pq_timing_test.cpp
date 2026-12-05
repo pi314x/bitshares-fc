@@ -224,6 +224,28 @@ namespace {
                [&]( size_t i ) { auto sig = detail::primary_sign( scheme::slh_dsa_sha2_128f, sks[i], msg, {}, nullptr ); (void)sig; } );
          }
       }
+      // SLH-DSA-SHA2-128f signing with ONE key and different messages. The FORS and hypertree
+      // indices are derived from the message digest and are public (they follow from the
+      // signature); FIPS 205 lets memory accesses depend on them. If varying only the message
+      // shows the same kind of difference as varying the key, the key-to-key difference is
+      // explained by these public indices.
+      {
+         const size_t n = samples / 4 + 10;
+         std::vector<unsigned char> pk, sk, x( 16 ), y( 16 ), z( 16 );
+         rnd( x.data(), 16 ); rnd( y.data(), 16 ); rnd( z.data(), 16 );
+         detail::slhdsa_keygen_internal( scheme::slh_dsa_sha2_128f, x, y, z, pk, sk );
+         std::vector<std::vector<unsigned char>> msgs( 2 * n, std::vector<unsigned char>( 32 ) );
+         unsigned char a[32], b[32];
+         rnd( a, 32 ); rnd( b, 32 );
+         for( int m = 0; m < 3; ++m )
+         {
+            std::snprintf( label, sizeof( label ), "SLH-DSA one key, message: %s", names[m] );
+            measure( label, n,
+               [&]( size_t i, int c ) { fill( msgs[i].data(), 32, c, m, a, b ); },
+               [&]( size_t i ) { auto sig = detail::primary_sign( scheme::slh_dsa_sha2_128f, sk, msgs[i], {}, nullptr ); (void)sig; } );
+         }
+      }
+
       // secp256k1 ECDH through OpenSSL (hybrid KEM component).
       {
          const auto peer = fc::ecc::private_key::generate().get_public_key();
