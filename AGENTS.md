@@ -20,7 +20,11 @@ Guidance for AI coding agents working in this repository (bitshares-fc).
   `-DFC_PQ_FAULT_INJECTION=ON` (`pq_fault_test`); see `POST_QUANTUM.md` and
   `.github/workflows/pq-assurance.yml`. Every change to `src/crypto/pq*` must pass all of
   them, plus `tests/pq_timing_test` (timing leaks) and the pinned determinism digest in
-  `pq_test`. If an intended format change alters a pinned known answer, say so explicitly
+  `pq_test`. Timing test design: build both classes along the same code path, and check a
+  fixed-vs-random finding with `pq_timing_test N ablation` (fixed A vs fixed B, null test)
+  before calling it a leak; on ARM64 runners repetition of identical data alone changes
+  timing. Operations whose time depends on public data by design (ML-DSA rejection
+  sampling, SLH-DSA WOTS+ chain lengths) are report-only; valgrind is their gate. If an intended format change alters a pinned known answer, say so explicitly
   in the commit message. Known unrelated failures in `all_tests` without network access:
   `websocket_test`, `websocket_test_with_proxy_header`, `api_tests/login_test`,
   `api_tests/optionals_test`.

@@ -98,19 +98,37 @@ a longer one nightly (`pq-nightly.yml`), together with 30 minutes of fuzzing per
 persistent, minimised corpus. The nightly workflow runs only from the default branch. The
 audit package is in `AUDIT.md`.
 
-**Open finding: timing differences on ARM64 (December 2026).** On GitHub's ARM64 runners
-(`ubuntu-24.04-arm`), the fixed-vs-random tests show differences that grow with the number of
-samples, i.e. reproducible, not noise: ML-KEM decapsulation with fixed vs random z |t| = 38.6
-(8000 samples per class) and 75.3 (32000) in one run, SLH-DSA-SHA2-128f signing |t| = 31.8
-(2010) and 50.5 (8010) in another; ECDH reached 9.6–14.0 at 32000 samples. The same code on
-x86-64 runners stays below 8 in every run. The valid-vs-invalid ciphertext test (implicit
-rejection) is clean on both. The cause is not known yet. Candidates: compiler-introduced
-secret-dependent branches in the aarch64 build (valgrind has so far only run on x86-64, so
-the constant-time job now also runs on ARM64, at both optimisation levels), data-dependent
-instruction timing on cores where ARM's DIT bit is not set, or measurement artifacts of the
-fixed class (for SLH-DSA, a fixed key and message also fix the public tree indices). Until
-this is resolved, ARM64 is **not** cleared for signing or decapsulation with long-term keys,
-and the ARM64 timing job stays red by design.
+**ARM64 timing differences (December 2026): analysed, no secret-dependent leak found.** On
+GitHub's ARM64 runners (`ubuntu-24.04-arm`) the first fixed-vs-random runs showed differences
+that grew with the number of samples (ML-KEM fixed vs random z: |t| = 38.6 at 8000 samples per
+class, 75.3 at 32000; SLH-DSA-SHA2-128f signing: 31.8 / 50.5; ECDH up to 14 at 32000), while
+x86-64 stayed below 8. The causes, established with a diagnostic mode of the timing test
+(`pq_timing_test N ablation`, report-only step in CI: fixed vs random, fixed A vs fixed B and
+random vs random for each operation):
+
+- ML-KEM: a measurement artifact. The two classes built their keys along different code paths
+  (copies of one object vs fresh objects). With both classes built the same way, all ARM64
+  runs are clean (|t| <= 2.8 at up to 32000 samples, also fixed A vs fixed B and null).
+- Repetition: on these runners even a plain `memcpy` of 3168 bytes shows fixed vs random
+  |t| = 4.7-9.2 while fixed A vs fixed B stays <= 2.5. Repeating the very same data is
+  measurably faster there, so fixed-vs-random alone overstates leaks on ARM64.
+- SLH-DSA: a dependence on public data, by design. WOTS+ signing iterates each hash chain as
+  many times as the corresponding digit of the signed value, and those values (the XMSS roots
+  of the lower layers and the FORS public key) are public: a verifier recomputes them, and the
+  vendored library declassifies them for exactly this reason. Different keys and different
+  messages therefore cost a different number of hash calls; cachegrind shows about +-0.03 % of
+  the instructions for SLH-DSA-SHA2-128f, across keys and across messages under one key. Two
+  fixed keys accordingly differ (|t| = 1.9 to 51, depending on the pair drawn). The SLH-DSA
+  case of the timing test is therefore report-only, like ML-DSA signing; the valgrind test
+  (clean on x86-64 and ARM64, at both optimisation levels) is the gate for secret-dependent
+  branches and memory accesses.
+- ECDH: no reproducible effect (|t| between 1.8 and 14 across the runs, fixed A vs fixed B <= 5.1, not
+  growing consistently with the sample count). Watched by the per-push and nightly jobs.
+
+ARM's DIT bit (data-independent timing) is not available on these runners, so the remaining
+hardware question (data-dependent instruction latency without DIT) can only be checked on
+dedicated hardware with DIT; this is part of the requested aarch64 audit. The ARM64 timing job
+is a regular gate again.
 
 Linking: on Linux, fc links the static OpenSSL with `--exclude-libs,libcrypto.a:libssl.a`, so
 executables do not re-export its symbols. Otherwise shared libraries that bring the system
@@ -135,7 +153,8 @@ Still open in fc:
 - HQC-128 in the hybrid KEM: NIST has not yet published a draft standard (FIPS 207
   expected); the component id is reserved.
 - OSS-Fuzz integration (needs acceptance by the OSS-Fuzz project).
-- Timing measurements on dedicated, quiet hardware in addition to shared CI runners.
+- Timing measurements on dedicated, quiet hardware (on ARM64 with and without DIT) in
+  addition to shared CI runners.
 - FN-DSA once FIPS 206 is final.
 - The external audits themselves (two firms, see `AUDIT.md`).
 

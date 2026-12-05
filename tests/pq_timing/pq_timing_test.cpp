@@ -25,6 +25,15 @@
  * Not covered here: ML-DSA signing, whose running time legitimately depends on the number
  * of rejection-sampling iterations (public by design in FIPS 204); the valgrind test covers
  * its secret-dependent control flow.
+ *
+ * Report only: SLH-DSA signing. WOTS+ signing runs each hash chain for as many steps as the
+ * corresponding digit of the value being signed (the XMSS roots of the lower layers and the
+ * FORS public key). These values are public, since a verifier recomputes them from the
+ * signature, and the vendored library declassifies them for exactly this reason. Different
+ * keys or messages therefore cost a different number of hash calls (about +-0.03 % of the
+ * instructions for SLH-DSA-SHA2-128f), which a fixed-vs-random test on a quiet machine
+ * detects. That is a dependence on public data, so it is printed but does not fail the
+ * test; the valgrind test is the gate for secret-dependent branches and memory accesses.
  */
 #include <fc/crypto/pq.hpp>
 
@@ -351,14 +360,13 @@ int main( int argc, char** argv )
       std::vector<unsigned char> a( 16 ), b( 16 ), d( 16 );
       rnd( a.data(), 16 ); rnd( b.data(), 16 ); rnd( d.data(), 16 );
       const std::vector<unsigned char> msg( 32, 0x42 );
-      leak |= measure( "SLH-DSA-SHA2-128f sign: fixed vs random key", n,
+      measure( "SLH-DSA-SHA2-128f sign (report only, see top)", n,
          [&]( size_t i, int c ) {
             // Same construction path for both classes (see the ML-KEM case).
             std::vector<unsigned char> pk, x = a, y = b, z = d;
             if( c ) { rnd( x.data(), 16 ); rnd( y.data(), 16 ); rnd( z.data(), 16 ); }
             detail::slhdsa_keygen_internal( scheme::slh_dsa_sha2_128f, x, y, z, pk, sks[i] ); },
-         [&]( size_t i ) { auto sig = detail::primary_sign( scheme::slh_dsa_sha2_128f, sks[i], msg, {}, nullptr ); (void)sig; } )
-         > threshold;
+         [&]( size_t i ) { auto sig = detail::primary_sign( scheme::slh_dsa_sha2_128f, sks[i], msg, {}, nullptr ); (void)sig; } );
    }
 
    // secp256k1 ECDH (hybrid KEM component): fixed vs random secret scalar, same peer key.

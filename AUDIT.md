@@ -82,9 +82,17 @@ Out of scope: bitshares-core consensus rules (separate audits per hardfork), wal
   system OpenSSL (libcurl in bitshares-core) could be bound to the static copy. Fixed on
   Linux with `--exclude-libs,libcrypto.a:libssl.a`; macOS and Windows builds still need a
   review of the same question.
-- **Open:** reproducible timing differences on ARM64 runners (ML-KEM fixed vs random z,
-  SLH-DSA fixed vs random key; x86-64 clean). See POST_QUANTUM.md for the numbers and the
-  candidate causes. Auditors are asked to include an aarch64 review (compiled code, DIT).
+- Timing differences on ARM64 runners (ML-KEM fixed vs random z, SLH-DSA fixed vs random
+  key; x86-64 clean). Analysed (see POST_QUANTUM.md): the ML-KEM effect was a measurement
+  artifact (different construction paths of the two classes, fixed); the SLH-DSA effect is the
+  by-design dependence of WOTS+ signing on public values (the case is now report-only, valgrind
+  is the gate); repeating identical data is measurably faster on these runners, even for
+  memcpy. DIT is not available there. Auditors are still asked to include an aarch64 review
+  (compiled code, behaviour with and without DIT, on dedicated hardware).
+- `uia_tests` / `cli_test` fixtures in bitshares-core failed intermittently with "Address
+  already in use": the P2P node checked the port with a temporary server and then bound the
+  real one, a documented race. Fixed in core (the real bind is retried, then falls back as the
+  check already did).
 - The PQ serializers were found by `fc::raw::pack` / `unpack` only if `pq.hpp` was included
   before `fc/io/raw.hpp` (otherwise a compile error, never a silent fallback). Fixed by
   forward declarations in `fc/io/raw_fwd.hpp`.
