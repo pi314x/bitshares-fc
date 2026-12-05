@@ -246,6 +246,30 @@ namespace {
          }
       }
 
+      // SLH-DSA-SHA2-128f: vary one key component only (fixed A vs fixed B), to tell a
+      // dependence on the secret parts (SK.seed, SK.prf) from one on the public PK.seed.
+      {
+         const size_t n = samples / 4 + 10;
+         std::vector<std::vector<unsigned char>> sks( 2 * n );
+         std::vector<unsigned char> base_x( 16 ), base_y( 16 ), base_z( 16 ), va( 16 ), vb( 16 );
+         rnd( base_x.data(), 16 ); rnd( base_y.data(), 16 ); rnd( base_z.data(), 16 );
+         rnd( va.data(), 16 ); rnd( vb.data(), 16 );
+         const std::vector<unsigned char> msg( 32, 0x42 );
+         const char* part_names[] = { "SK.seed", "SK.prf", "PK.seed" };
+         // slhdsa_keygen_internal( scheme, sk_seed, sk_prf, pk_seed, pk, sk )
+         for( int part = 0; part < 3; ++part )
+         {
+            std::snprintf( label, sizeof( label ), "SLH-DSA only %s: fixed A vs fixed B", part_names[part] );
+            measure( label, n,
+               [&]( size_t i, int c ) {
+                  std::vector<unsigned char> pk, x = base_x, y = base_y, z = base_z;
+                  std::vector<unsigned char>& v = part == 0 ? x : part == 1 ? y : z;
+                  v = c ? vb : va;
+                  detail::slhdsa_keygen_internal( scheme::slh_dsa_sha2_128f, x, y, z, pk, sks[i] ); },
+               [&]( size_t i ) { auto sig = detail::primary_sign( scheme::slh_dsa_sha2_128f, sks[i], msg, {}, nullptr ); (void)sig; } );
+         }
+      }
+
       // secp256k1 ECDH through OpenSSL (hybrid KEM component).
       {
          const auto peer = fc::ecc::private_key::generate().get_public_key();
