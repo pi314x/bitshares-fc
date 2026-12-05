@@ -98,6 +98,20 @@ a longer one nightly (`pq-nightly.yml`), together with 30 minutes of fuzzing per
 persistent, minimised corpus. The nightly workflow runs only from the default branch. The
 audit package is in `AUDIT.md`.
 
+**Open finding: timing differences on ARM64 (December 2026).** On GitHub's ARM64 runners
+(`ubuntu-24.04-arm`), the fixed-vs-random tests show differences that grow with the number of
+samples, i.e. reproducible, not noise: ML-KEM decapsulation with fixed vs random z |t| = 38.6
+(8000 samples per class) and 75.3 (32000) in one run, SLH-DSA-SHA2-128f signing |t| = 31.8
+(2010) and 50.5 (8010) in another; ECDH reached 9.6–14.0 at 32000 samples. The same code on
+x86-64 runners stays below 8 in every run. The valid-vs-invalid ciphertext test (implicit
+rejection) is clean on both. The cause is not known yet. Candidates: compiler-introduced
+secret-dependent branches in the aarch64 build (valgrind has so far only run on x86-64, so
+the constant-time job now also runs on ARM64, at both optimisation levels), data-dependent
+instruction timing on cores where ARM's DIT bit is not set, or measurement artifacts of the
+fixed class (for SLH-DSA, a fixed key and message also fix the public tree indices). Until
+this is resolved, ARM64 is **not** cleared for signing or decapsulation with long-term keys,
+and the ARM64 timing job stays red by design.
+
 Linking: on Linux, fc links the static OpenSSL with `--exclude-libs,libcrypto.a:libssl.a`, so
 executables do not re-export its symbols. Otherwise shared libraries that bring the system
 OpenSSL (for example libcurl in bitshares-core) would be bound to the static copy, mixing two

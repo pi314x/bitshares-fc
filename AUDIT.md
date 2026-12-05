@@ -82,6 +82,9 @@ Out of scope: bitshares-core consensus rules (separate audits per hardfork), wal
   system OpenSSL (libcurl in bitshares-core) could be bound to the static copy. Fixed on
   Linux with `--exclude-libs,libcrypto.a:libssl.a`; macOS and Windows builds still need a
   review of the same question.
+- **Open:** reproducible timing differences on ARM64 runners (ML-KEM fixed vs random z,
+  SLH-DSA fixed vs random key; x86-64 clean). See POST_QUANTUM.md for the numbers and the
+  candidate causes. Auditors are asked to include an aarch64 review (compiled code, DIT).
 - The PQ serializers were found by `fc::raw::pack` / `unpack` only if `pq.hpp` was included
   before `fc/io/raw.hpp` (otherwise a compile error, never a silent fallback). Fixed by
   forward declarations in `fc/io/raw_fwd.hpp`.

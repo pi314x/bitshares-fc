@@ -87,8 +87,15 @@ jobs:
           oom-*
 
   constant-time:
-    name: Constant-time check (valgrind)
-    runs-on: ubuntu-24.04
+    # Both architectures and both optimisation levels: the compiler can introduce
+    # secret-dependent branches that exist only in one of these builds.
+    name: Constant-time check (valgrind, ${{ matrix.os }}, ${{ matrix.build }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-24.04, ubuntu-24.04-arm ]
+        build: [ RelWithDebInfo, Release ]
     steps:
     - uses: actions/checkout@v7
       with:
@@ -98,9 +105,9 @@ jobs:
     - uses: ./.github/actions/openssl-pq
     - name: Build
       run: |
-        cmake -S . -B _build -D CMAKE_BUILD_TYPE=RelWithDebInfo \
+        cmake -S . -B _build -D CMAKE_BUILD_TYPE=${{ matrix.build }} \
               -D OPENSSL_ROOT_DIR="$OPENSSL_PQ_ROOT" -D FC_PQ_CT_TESTING=ON
-        make -j 2 -C _build pq_ct_test
+        make -j 4 -C _build pq_ct_test
     - name: Harness self-check (a secret-dependent branch must be detected)
       run: |
         if valgrind --error-exitcode=1 _build/tests/pq_ct_test --self-check; then
