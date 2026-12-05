@@ -201,3 +201,10 @@ jobs:
         _build/tests/pq_timing_test 8000 dit | tee timing-dit.txt
         { echo '### With PSTATE.DIT (8000 samples per class, report only)'; echo '```'; cat timing-dit.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
         exit 0
+    - name: Diagnostic - repetition vs value ablation (report only)
+      if: always()
+      run: |
+        set +e
+        _build/tests/pq_timing_test 16000 ablation | tee timing-ablation.txt
+        { echo '### Ablation: fixed vs random / fixed A vs fixed B / null (16000 samples per class, report only)'; echo '```'; cat timing-ablation.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+        exit 0

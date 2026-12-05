@@ -8,10 +8,14 @@
  * confidence, i.e. a timing leak. Measurements are cropped at several percentiles, as in
  * dudect, to reduce noise; the largest |t| over the crops is reported.
  *
- * Usage: pq_timing_test [samples per class, default 2000] [dit]
+ * Usage: pq_timing_test [samples per class, default 2000] [dit | ablation]
  *   dit: on aarch64, set PSTATE.DIT (Data Independent Timing, Armv8.4) before measuring.
  *        Arm guarantees data-independent latency of data-processing instructions only
  *        with DIT set; this option shows whether a difference comes from that.
+ *   ablation: diagnostic only, always exits 0. Separates a dependence on the secret's value
+ *        from a dependence on repetition (class 0 repeats the very same data, class 1 does
+ *        not): fixed-A vs fixed-B, random vs random (null test), and the same comparisons
+ *        for SHAKE-256 and memcpy, which have no data-dependent code at all.
  * Exit code 1 if an operation that must be constant time shows |t| > 10.
  *
  * Positive control: the legacy fc::ecc ECDH multiplies with the variable-time
@@ -24,9 +28,12 @@
  */
 #include <fc/crypto/pq.hpp>
 
+#include <openssl/evp.h>
 #include <openssl/rand.h>
 
 #include <algorithm>
+#include <array>
+#include <cstring>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -123,6 +130,103 @@ namespace {
    }
 
    template<typename T> void rnd( T* p, size_t n ) { RAND_bytes( reinterpret_cast<unsigned char*>( p ), static_cast<int>( n ) ); }
+   /// Diagnostic for a fixed-vs-random difference: is it the value of the secret, or the fact
+   /// that class 0 repeats identical data? Each comparison is run in three forms:
+   /// fixed vs random, fixed A vs fixed B (two different repeated values) and random vs
+   /// random (null test, both classes drawn the same way).
+   int ablation( size_t samples )
+   {
+      enum mode { fixed_random, fixed_fixed, random_random };
+      const char* names[] = { "fixed vs random", "fixed A vs fixed B", "random vs random (null)" };
+      // fill(dst, cls, m, a, b): class data for mode m from fixed values a (class 0) and b.
+      auto fill = []( unsigned char* dst, size_t n, int c, int m, const unsigned char* a, const unsigned char* b ) {
+         if( m == fixed_random ) { if( c ) rnd( dst, n ); else std::memcpy( dst, a, n ); }
+         else if( m == fixed_fixed ) std::memcpy( dst, c ? b : a, n );
+         else rnd( dst, n );
+      };
+      char label[96];
+
+      // ML-KEM-1024 implicit rejection, varying z only (as in the main test).
+      {
+         std::vector<kem::private_key> keys( 2 * samples );
+         std::array<unsigned char, kem::keygen_seed_size> base;
+         rnd( base.data(), base.size() );
+         unsigned char za[32], zb[32];
+         rnd( za, 32 ); rnd( zb, 32 );
+         std::vector<char> ct( kem::ciphertext_size );
+         rnd( ct.data(), ct.size() );
+         for( int m = 0; m < 3; ++m )
+         {
+            std::snprintf( label, sizeof( label ), "ML-KEM z: %s", names[m] );
+            measure( label, samples,
+               [&]( size_t i, int c ) {
+                  auto s2 = base;
+                  fill( s2.data() + 32, 32, c, m, za, zb );
+                  keys[i] = kem::private_key::from_seed( s2 ); },
+               [&]( size_t i ) { volatile auto ss = keys[i].decapsulate( ct ); (void)ss; } );
+         }
+      }
+
+      // SHAKE-256 over 64 bytes (the J(z||c) step has this shape): pure bitwise code.
+      {
+         std::vector<std::array<unsigned char, 64>> in( 2 * samples );
+         unsigned char a[64], b[64];
+         rnd( a, 64 ); rnd( b, 64 );
+         EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+         for( int m = 0; m < 3; ++m )
+         {
+            std::snprintf( label, sizeof( label ), "SHAKE-256: %s", names[m] );
+            measure( label, samples,
+               [&]( size_t i, int c ) { fill( in[i].data(), 64, c, m, a, b ); },
+               [&]( size_t i ) {
+                  unsigned char out[32];
+                  EVP_DigestInit_ex( ctx, EVP_shake256(), nullptr );
+                  EVP_DigestUpdate( ctx, in[i].data(), 64 );
+                  EVP_DigestFinalXOF( ctx, out, sizeof( out ) );
+                  volatile unsigned char sink = out[0]; (void)sink; } );
+         }
+         EVP_MD_CTX_free( ctx );
+      }
+
+      // memcpy of a decapsulation-key-sized buffer: no computation at all.
+      {
+         const size_t n = 3168;
+         std::vector<std::vector<unsigned char>> in( 2 * samples, std::vector<unsigned char>( n ) );
+         std::vector<unsigned char> a( n ), b( n ), out( n );
+         rnd( a.data(), n ); rnd( b.data(), n );
+         for( int m = 0; m < 3; ++m )
+         {
+            std::snprintf( label, sizeof( label ), "memcpy 3168 B: %s", names[m] );
+            measure( label, samples,
+               [&]( size_t i, int c ) { fill( in[i].data(), n, c, m, a.data(), b.data() ); },
+               [&]( size_t i ) {
+                  std::memcpy( out.data(), in[i].data(), n );
+                  __asm__ volatile( "" ::"r"( out.data() ) : "memory" ); } );
+         }
+      }
+
+      // SLH-DSA-SHA2-128f signing, fixed A vs fixed B and null.
+      {
+         const size_t n = samples / 4 + 10;
+         std::vector<std::vector<unsigned char>> sks( 2 * n );
+         unsigned char a[48], b[48];
+         rnd( a, 48 ); rnd( b, 48 );
+         const std::vector<unsigned char> msg( 32, 0x42 );
+         for( int m = 0; m < 3; ++m )
+         {
+            std::snprintf( label, sizeof( label ), "SLH-DSA sign: %s", names[m] );
+            measure( label, n,
+               [&]( size_t i, int c ) {
+                  unsigned char k[48];
+                  fill( k, 48, c, m, a, b );
+                  std::vector<unsigned char> pk, x( k, k + 16 ), y( k + 16, k + 32 ), z( k + 32, k + 48 );
+                  detail::slhdsa_keygen_internal( scheme::slh_dsa_sha2_128f, x, y, z, pk, sks[i] ); },
+               [&]( size_t i ) { auto sig = detail::primary_sign( scheme::slh_dsa_sha2_128f, sks[i], msg, {}, nullptr ); (void)sig; } );
+         }
+      }
+      std::printf( "RESULT: ablation finished (diagnostic, no verdict)\n" );
+      return 0;
+   }
 }
 
 int main( int argc, char** argv )
@@ -135,6 +239,8 @@ int main( int argc, char** argv )
       if( !on )
          return 3;
    }
+   if( argc > 2 && std::string( argv[2] ) == "ablation" )
+      return ablation( samples );
    const double threshold = 10.0;
    bool leak = false;
 
