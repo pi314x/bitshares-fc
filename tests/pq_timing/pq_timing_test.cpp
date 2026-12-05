@@ -160,13 +160,15 @@ int main( int argc, char** argv )
       std::vector<kem::private_key> keys( 2 * samples );
       std::array<unsigned char, kem::keygen_seed_size> fixed;
       rnd( fixed.data(), fixed.size() );
-      const auto fixed_key = kem::private_key::from_seed( fixed );
       std::vector<char> ct( kem::ciphertext_size );
       rnd( ct.data(), ct.size() );
+      // Both classes build their keys the same way (from_seed), so that heap layout and
+      // alignment cannot differ systematically between the classes.
       leak |= measure( "ML-KEM-1024 decaps: fixed vs random z (rejection)", samples,
          [&]( size_t i, int c ) {
-            if( c ) { auto s2 = fixed; rnd( s2.data() + 32, 32 ); keys[i] = kem::private_key::from_seed( s2 ); }
-            else keys[i] = fixed_key; },
+            auto s2 = fixed;
+            if( c ) rnd( s2.data() + 32, 32 );
+            keys[i] = kem::private_key::from_seed( s2 ); },
          [&]( size_t i ) { volatile auto ss = keys[i].decapsulate( ct ); (void)ss; } ) > threshold;
    }
 
@@ -174,17 +176,15 @@ int main( int argc, char** argv )
    {
       const size_t n = samples / 4 + 10;   // signing is slow; fewer samples
       std::vector<std::vector<unsigned char>> sks( 2 * n );
-      std::vector<unsigned char> fixed_pk, fixed_sk;
       std::vector<unsigned char> a( 16 ), b( 16 ), d( 16 );
       rnd( a.data(), 16 ); rnd( b.data(), 16 ); rnd( d.data(), 16 );
-      detail::slhdsa_keygen_internal( scheme::slh_dsa_sha2_128f, a, b, d, fixed_pk, fixed_sk );
       const std::vector<unsigned char> msg( 32, 0x42 );
       leak |= measure( "SLH-DSA-SHA2-128f sign: fixed vs random key", n,
          [&]( size_t i, int c ) {
-            if( c ) { std::vector<unsigned char> pk, x( 16 ), y( 16 ), z( 16 );
-                      rnd( x.data(), 16 ); rnd( y.data(), 16 ); rnd( z.data(), 16 );
-                      detail::slhdsa_keygen_internal( scheme::slh_dsa_sha2_128f, x, y, z, pk, sks[i] ); }
-            else sks[i] = fixed_sk; },
+            // Same construction path for both classes (see the ML-KEM case).
+            std::vector<unsigned char> pk, x = a, y = b, z = d;
+            if( c ) { rnd( x.data(), 16 ); rnd( y.data(), 16 ); rnd( z.data(), 16 ); }
+            detail::slhdsa_keygen_internal( scheme::slh_dsa_sha2_128f, x, y, z, pk, sks[i] ); },
          [&]( size_t i ) { auto sig = detail::primary_sign( scheme::slh_dsa_sha2_128f, sks[i], msg, {}, nullptr ); (void)sig; } )
          > threshold;
    }
@@ -193,7 +193,9 @@ int main( int argc, char** argv )
    const auto peer = fc::ecc::private_key::generate().get_public_key();
    std::vector<fc::ecc::private_key> scalars( 2 * samples );
    const auto fixed_scalar = fc::ecc::private_key::regenerate( fc::sha256::hash( std::string( "low weight" ) ) );
-   auto prep = [&]( size_t i, int c ) { scalars[i] = c ? fc::ecc::private_key::generate() : fixed_scalar; };
+   const auto fixed_secret = fixed_scalar.get_secret();
+   auto prep = [&]( size_t i, int c ) {
+      scalars[i] = fc::ecc::private_key::regenerate( c ? fc::ecc::private_key::generate().get_secret() : fixed_secret ); };
    leak |= measure( "ECDH (OpenSSL ladder, used by hybrid KEM)", samples, prep,
       [&]( size_t i ) { volatile auto ss = ecdh_shared_secret( scalars[i], peer ); (void)ss; } ) > threshold;
 
