@@ -34,8 +34,24 @@ Done:
   - `private_key::generate / from_seed / sign` (hedged); the expanded key is wiped.
   - `public_key::verify` with dual verification; `commitment()`.
   - `derive_seed`, `recovery_commitment`, `canary_public_key`, `sha3_256`.
-  - `fc::raw` and variant serialization with exact size checks before allocation.
+  - `ecdsa_canary_public_key`: secp256k1 canary by try-and-increment from a published
+    seed (`SHA-256("BTS-PQ-CANARY/secp256k1/" || seed || "/" || counter)`, first x on the
+    curve, even y).
+  - `verifier_disagreement_count()`: number of dual-verification disagreements; node
+    operators must alert on any non-zero value.
+  - `fc::raw` and variant serialization with exact size checks before allocation. PQ wire
+    types are parsed strictly: lengths and counts must be canonical varints, and hybrid
+    components unique and ascending, so every value has exactly one encoding. (The first
+    fuzzing run found that `fc::unsigned_int` accepts overlong varints; it is unchanged for
+    historical data, but PQ types no longer use it for parsing.)
   - `kem::` ML-KEM-1024: keygen, encapsulation with the FIPS 203 key check, decapsulation.
+  - `hybrid::` the KEM combiner of core plan section 4.2 for memos and P2P:
+    secp256k1-ECDH (optional, dropped at the sunset) + ML-KEM-1024 (mandatory), with
+    `K = HKDF-SHA-512(ss_ecdh || ss_mlkem, "BTS-KEM-v2" || (id || ct)... || pk commitment)`,
+    and `seal` / `open` with AES-256-GCM (key and nonce from K, caller-supplied AAD).
+    Component ids are stable; `hqc_128` (3) is reserved and rejected until NIST publishes
+    the HQC standard. A sender must use exactly the recipient key's components, so a
+    component cannot be stripped (no downgrade).
 - Vendored, pinned primary implementations (git submodules, unmodified):
   - `vendor/mldsa-native` v2.1.0 (PQ Code Package, ML-DSA).
   - `vendor/mlkem-native` v2.1.0 (PQ Code Package, ML-KEM).
@@ -51,7 +67,23 @@ Done:
   - OpenSSL cross-checks: same keys from the same seed; OpenSSL signs and fc verifies;
     ML-KEM encapsulation and decapsulation in both directions.
   - Round trips, tampering, wrong scheme, malformed sizes, serialization, derivation,
-    canaries.
+    canaries (the ECDSA canary is re-checked with OpenSSL BIGNUM arithmetic).
+  - Hybrid KEM: K is recomputed from the formula with independent code (fc::ecc for ECDH,
+    OpenSSL for ML-KEM decapsulation and HKDF) and pinned as a known answer; downgrade,
+    malformed and tampered messages are rejected.
+
+Assurance builds (none of them is for a node; all are refused together with
+`FC_PQ_REQUIRE_PINNED_OPENSSL`) and the CI workflow `.github/workflows/pq-assurance.yml`:
+
+| Build option | What it checks | Run |
+|---|---|---|
+| `FC_SANITIZE=address,undefined` | Memory errors and undefined behaviour in `pq_test` | `tests/pq_test` |
+| `FC_BUILD_FUZZERS=ON` (Clang) | libFuzzer targets in `tests/fuzz/`: all deserializers, variant parsing, hybrid `open`, and **differential** targets that abort if the vendored code and OpenSSL disagree on a signature verification or an ML-KEM decapsulation | `tests/fuzz_<name> -max_total_time=300 <corpus dir>` |
+| `FC_PQ_CT_TESTING=ON` | Constant time: secret inputs are marked undefined for valgrind, which reports any branch or memory access that depends on them (ML-DSA keygen/sign, SLH-DSA keygen/sign, ML-KEM keygen/encaps/decaps incl. implicit rejection) | `valgrind --error-exitcode=1 tests/pq_ct_test` |
+| `FC_PQ_FAULT_INJECTION=ON` | The dual-verification rule: forcing either verifier to the wrong answer makes the signature invalid and is counted | `tests/pq_fault_test` |
+
+The constant-time check does not see variable-latency instructions (such as division on
+some CPUs) without a patched valgrind, and it does not cover OpenSSL's own code.
 
 Build:
 
@@ -64,12 +96,11 @@ make fc pq_test && tests/pq_test
 
 Still open in fc:
 
-- Hybrid KEM combiner (X25519 + ML-KEM-1024 [+ HQC] -> HKDF-SHA-512, SP 800-227) for memos
-  and P2P; HQC once NIST publishes the standard.
-- ECDSA canary keys via hash-to-curve.
-- Fuzz targets for the parsers; ASan / UBSan and cross-architecture CI.
-- Timing-leak tests; test of the dual-verify disagreement path with a fault-injection
-  build.
+- HQC-128 in the hybrid KEM once NIST publishes the standard (the component id is reserved).
+- Continuous fuzzing (OSS-Fuzz or a long-running fuzz job) beyond the 2 minutes per
+  target in CI; cross-architecture (ARM64) CI.
+- Statistical timing measurements on real hardware (e.g. dudect) in addition to the
+  valgrind check.
 - Argon2id wrapper (light profile); FN-DSA once FIPS 206 is final.
 - External audit before HF-PQ1.
 

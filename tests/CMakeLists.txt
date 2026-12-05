@@ -65,3 +65,22 @@ add_executable( all_tests all_tests.cpp
                           )
 target_link_libraries( all_tests fc )
 target_compile_definitions( all_tests PRIVATE FC_PQ_VECTOR_DIR="${CMAKE_CURRENT_SOURCE_DIR}/crypto/pq_vectors" )
+
+# --- Post-quantum assurance builds (see POST_QUANTUM.md) ---
+if( FC_PQ_FAULT_INJECTION )
+    add_executable( pq_fault_test all_tests.cpp crypto/pq_fault_tests.cpp )
+    target_link_libraries( pq_fault_test fc )
+endif()
+
+if( FC_PQ_CT_TESTING )
+    add_executable( pq_ct_test pq_ct/pq_ct_test.cpp )
+    target_include_directories( pq_ct_test PRIVATE ${VALGRIND_INCLUDE_DIR} )
+    target_link_libraries( pq_ct_test fc )
+endif()
+
+if( FC_BUILD_FUZZERS )
+    foreach( fuzzer fuzz_pq_unpack fuzz_pq_verify_diff fuzz_mlkem_decaps_diff fuzz_hybrid_open fuzz_pq_variant )
+        add_executable( ${fuzzer} fuzz/${fuzzer}.cpp )
+        target_link_libraries( ${fuzzer} fc -fsanitize=fuzzer )
+    endforeach()
+endif()

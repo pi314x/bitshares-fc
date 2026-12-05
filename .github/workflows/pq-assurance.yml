@@ -1,0 +1,133 @@
+name: Post-quantum assurance
+# Assurance builds for fc::pq (see POST_QUANTUM.md): sanitizers, differential fuzzing,
+# valgrind constant-time checks, fault injection of the dual verifier, and the consensus
+# build configuration. None of these builds is meant to run a node.
+on: [ push, pull_request ]
+env:
+  DEPS: >-
+    ccache libboost-thread-dev libboost-iostreams-dev libboost-date-time-dev
+    libboost-system-dev libboost-filesystem-dev libboost-program-options-dev
+    libboost-chrono-dev libboost-test-dev libboost-context-dev libboost-regex-dev
+    libboost-coroutine-dev libzstd-dev libbz2-dev liblzma-dev
+jobs:
+  sanitizers:
+    name: ASan + UBSan (pq_test)
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: recursive
+    - name: Install dependencies
+      run: sudo apt-get update && sudo apt-get install -y $DEPS
+    - uses: ./.github/actions/openssl-pq
+    - name: Build
+      run: |
+        cmake -S . -B _build -D CMAKE_BUILD_TYPE=RelWithDebInfo \
+              -D OPENSSL_ROOT_DIR="$OPENSSL_PQ_ROOT" -D FC_SANITIZE=address,undefined
+        make -j 2 -C _build pq_test
+    - name: Test
+      env:
+        ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
+        UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+      run: _build/tests/pq_test -l test_suite
+
+  fuzz:
+    name: Differential fuzzing (libFuzzer)
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: recursive
+    - name: Install dependencies
+      run: sudo apt-get update && sudo apt-get install -y $DEPS clang libclang-rt-18-dev
+    - uses: ./.github/actions/openssl-pq
+    - name: Build
+      run: |
+        cmake -S . -B _build -D CMAKE_BUILD_TYPE=RelWithDebInfo \
+              -D CMAKE_C_COMPILER=clang -D CMAKE_CXX_COMPILER=clang++ \
+              -D OPENSSL_ROOT_DIR="$OPENSSL_PQ_ROOT" -D FC_SANITIZE=address,undefined \
+              -D FC_BUILD_FUZZERS=ON
+        make -j 2 -C _build fuzz_pq_unpack fuzz_pq_verify_diff fuzz_mlkem_decaps_diff \
+                            fuzz_hybrid_open fuzz_pq_variant
+    - name: Fuzz
+      env:
+        ASAN_OPTIONS: detect_leaks=0
+      run: |
+        for f in fuzz_pq_unpack fuzz_pq_verify_diff fuzz_mlkem_decaps_diff fuzz_hybrid_open fuzz_pq_variant; do
+          mkdir -p "corpus/$f"
+          echo "::group::$f"
+          "_build/tests/$f" -max_total_time=120 -timeout=30 -rss_limit_mb=4096 -print_final_stats=1 "corpus/$f"
+          echo "::endgroup::"
+        done
+    - name: Keep crashing inputs
+      if: failure()
+      uses: actions/upload-artifact@v6
+      with:
+        name: fuzz-crashes
+        path: |
+          crash-*
+          timeout-*
+          oom-*
+
+  constant-time:
+    name: Constant-time check (valgrind)
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: recursive
+    - name: Install dependencies
+      run: sudo apt-get update && sudo apt-get install -y $DEPS valgrind
+    - uses: ./.github/actions/openssl-pq
+    - name: Build
+      run: |
+        cmake -S . -B _build -D CMAKE_BUILD_TYPE=RelWithDebInfo \
+              -D OPENSSL_ROOT_DIR="$OPENSSL_PQ_ROOT" -D FC_PQ_CT_TESTING=ON
+        make -j 2 -C _build pq_ct_test
+    - name: Harness self-check (a secret-dependent branch must be detected)
+      run: |
+        if valgrind --error-exitcode=1 _build/tests/pq_ct_test --self-check; then
+          echo "valgrind did not detect the deliberate secret-dependent branch"; exit 1
+        fi
+    - name: Run under valgrind
+      run: valgrind --error-exitcode=1 --track-origins=yes _build/tests/pq_ct_test
+
+  fault-injection:
+    name: Dual-verifier fault injection
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: recursive
+    - name: Install dependencies
+      run: sudo apt-get update && sudo apt-get install -y $DEPS
+    - uses: ./.github/actions/openssl-pq
+    - name: Build
+      run: |
+        cmake -S . -B _build -D CMAKE_BUILD_TYPE=Release \
+              -D OPENSSL_ROOT_DIR="$OPENSSL_PQ_ROOT" -D FC_PQ_FAULT_INJECTION=ON
+        make -j 2 -C _build pq_fault_test
+    - name: Test
+      run: _build/tests/pq_fault_test -l test_suite
+
+  consensus-config:
+    name: Consensus build configuration
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: recursive
+    - name: Install dependencies
+      run: sudo apt-get update && sudo apt-get install -y $DEPS
+    - uses: ./.github/actions/openssl-pq
+    - name: Pinned OpenSSL is accepted
+      run: cmake -S . -B _ok -D OPENSSL_ROOT_DIR="$OPENSSL_PQ_ROOT" -D FC_PQ_REQUIRE_PINNED_OPENSSL=ON
+    - name: Test-only options are refused in a consensus build
+      run: |
+        if cmake -S . -B _bad -D OPENSSL_ROOT_DIR="$OPENSSL_PQ_ROOT" -D FC_PQ_REQUIRE_PINNED_OPENSSL=ON \
+                 -D FC_PQ_FAULT_INJECTION=ON; then
+          echo "fault injection was accepted in a consensus build"; exit 1
+        fi
+    - name: System OpenSSL < 3.5 is refused
+      run: |
+        if cmake -S . -B _old; then echo "OpenSSL < 3.5 was accepted"; exit 1; fi

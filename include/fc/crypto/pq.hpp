@@ -9,16 +9,19 @@
  * - Verification: by the vendored PQ Code Package implementation and, when built
  *   with FC_PQ_DUAL_VERIFY (default), additionally by the pinned OpenSSL >= 3.5.
  *   A signature is valid only if both accept it.
- * - Key encapsulation: ML-KEM-1024 (FIPS 203).
+ * - Key encapsulation: ML-KEM-1024 (FIPS 203), and the hybrid KEM of plan section 4.2
+ *   (secp256k1-ECDH + ML-KEM-1024, HQC-128 reserved) with AES-256-GCM for memos and P2P.
  *
  * Status: draft implementation of Phase 1 (fc crypto layer). Not used by consensus
  * code yet; requires human review before any hardfork code depends on it.
  */
 #include <fc/container/zeroed_array.hpp>
+#include <fc/crypto/elliptic.hpp>
 #include <fc/crypto/sha256.hpp>
 #include <fc/exception/exception.hpp>
 #include <fc/io/raw_fwd.hpp>
 #include <fc/io/varint.hpp>
+#include <fc/optional.hpp>
 
 #include <array>
 #include <cstdint>
@@ -164,8 +167,24 @@ namespace fc { namespace pq {
     */
    public_key canary_public_key( scheme s, const std::string& published_seed );
 
+   /**
+    * ECDSA canary public key with no known private key: the first x in
+    * SHA-256( "BTS-PQ-CANARY/secp256k1/" || published_seed || "/" || counter ), counter = 0, 1, ...
+    * that is the x-coordinate of a secp256k1 point, with even y (prefix 0x02). This is the
+    * usual try-and-increment "nothing up my sleeve" construction; the input is public, so
+    * its variable running time leaks nothing.
+    */
+   fc::ecc::public_key ecdsa_canary_public_key( const std::string& published_seed );
+
    /// SHA3-256 (FIPS 202), as used for key commitments.
    fc::sha256 sha3_256( const char* data, size_t size );
+
+   /**
+    * Number of signatures on which the two independent verifiers disagreed since the process
+    * started. Each disagreement is treated as an invalid signature and logged; node operators
+    * must alert on any non-zero value (it means a bug in one implementation or an attack).
+    */
+   uint64_t verifier_disagreement_count();
 
    /// ML-KEM-1024 (FIPS 203).
    namespace kem {
@@ -207,6 +226,96 @@ namespace fc { namespace pq {
       encapsulation encapsulate( const std::vector<char>& public_key );
    }
 
+   /**
+    * Hybrid KEM for memos and P2P (plan section 4.2, SP 800-227 / SP 800-56C):
+    *
+    *   K = HKDF-SHA-512( ikm  = ss_ecdh || ss_mlkem [ || ss_hqc ],
+    *                     info = "BTS-KEM-v2" || (id || ct) for each component, ascending id
+    *                            || recipient public key commitment,
+    *                     L = 64 )
+    *
+    * K stays secret as long as any one component is unbroken. ML-KEM-1024 is mandatory; the
+    * secp256k1-ECDH component is optional so that it can be dropped at the ECDSA sunset. The
+    * components a sender uses must equal the recipient key's components (no downgrade).
+    * Sealing uses AES-256-GCM with key = K[0..32) and nonce = K[32..44); K is fresh for every
+    * message, so the nonce never repeats under one key.
+    */
+   namespace hybrid {
+      /// Stable component ids. Values are part of the protocol and must never change.
+      enum class component : uint8_t {
+         ecdh_secp256k1 = 1,   ///< ct = ephemeral compressed public key (33 bytes), ss = SHA-512(x)
+         ml_kem_1024    = 2,   ///< FIPS 203
+         hqc_128        = 3    ///< reserved until NIST publishes the HQC standard; rejected today
+      };
+      bool is_supported( component c );
+      /// Exact ciphertext size of a supported component.
+      size_t ciphertext_size( component c );
+
+      constexpr size_t key_size    = 64;   ///< size of K
+      constexpr size_t aes_key_size = 32;
+      constexpr size_t nonce_size  = 12;
+      constexpr size_t tag_size    = 16;
+      using key_type = zero_initialized_array<unsigned char, key_size>;
+
+      struct public_key {
+         fc::optional<fc::ecc::public_key> ecdh;    ///< absent after the ECDSA sunset
+         std::vector<char>                 mlkem;   ///< ML-KEM-1024 encapsulation key, required
+
+         std::vector<component> components()const;
+         /// SHA3-256( "BTS-KEM-v2/PK" || (id || public key) for each component ).
+         fc::sha256 commitment()const;
+      };
+
+      class private_key {
+         public:
+            static private_key generate( bool with_ecdh = true );
+            static private_key from_parts( const fc::optional<fc::ecc::private_key>& ecdh,
+                                           const kem::private_key& mlkem );
+            public_key get_public_key()const;
+            const fc::optional<fc::ecc::private_key>& ecdh()const  { return _ecdh; }
+            const kem::private_key&                   mlkem()const { return _mlkem; }
+         private:
+            fc::optional<fc::ecc::private_key> _ecdh;
+            kem::private_key                   _mlkem;
+      };
+
+      struct component_ciphertext {
+         component         id = component::ml_kem_1024;
+         std::vector<char> data;
+      };
+
+      struct encapsulation {
+         std::vector<component_ciphertext> ciphertexts;   ///< ascending component id
+         key_type                          key;
+      };
+
+      encapsulation encapsulate( const public_key& recipient );
+      /// Throws if the ciphertext components do not match the recipient key or are malformed.
+      key_type decapsulate( const private_key& recipient, const std::vector<component_ciphertext>& ciphertexts );
+
+      struct sealed_message {
+         std::vector<component_ciphertext>  kem_ciphertexts;
+         std::vector<char>                  ciphertext;   ///< AES-256-GCM output, same length as plaintext
+         std::array<unsigned char, tag_size> tag{};
+      };
+
+      /// aad is authenticated but not encrypted (e.g. sender, recipient and memo version).
+      sealed_message seal( const public_key& recipient, const std::vector<char>& plaintext,
+                           const std::vector<char>& aad );
+      /// Throws fc::exception if the message was modified or is not for this key.
+      std::vector<char> open( const private_key& recipient, const sealed_message& msg,
+                              const std::vector<char>& aad );
+   }
+
+#ifdef FC_PQ_FAULT_INJECTION
+   /// Test-only build (FC_PQ_FAULT_INJECTION=ON, never for nodes): forces one verifier to
+   /// return the wrong answer, to test the disagreement path.
+   namespace testing {
+      enum class verifier_fault { none, flip_primary, flip_openssl };
+      void set_verifier_fault( verifier_fault f );
+   }
+#endif
+
    /// Low-level entry points with explicit context and randomness, for test vectors.
    namespace detail {
       void mldsa_keygen_internal( scheme s, const unsigned char xi[32],
@@ -238,6 +347,14 @@ namespace fc { namespace pq {
       /// FIPS 203 input checks (section 7.2 / 7.3).
       bool mlkem_check_public_key( const std::vector<unsigned char>& pk );
       bool mlkem_check_secret_key( const std::vector<unsigned char>& sk );
+      /// Hybrid encapsulation with explicit randomness (ephemeral ECDH secret, ML-KEM m).
+      hybrid::encapsulation hybrid_encapsulate_derand( const hybrid::public_key& recipient,
+                                                       const fc::sha256& ecdh_ephemeral_secret,
+                                                       const std::array<unsigned char, 32>& mlkem_m );
+      /// The combiner alone: K from the component shared secrets and ciphertexts.
+      hybrid::key_type hybrid_combine( const std::vector<std::pair<hybrid::component, std::vector<unsigned char>>>& shared_secrets,
+                                       const std::vector<hybrid::component_ciphertext>& ciphertexts,
+                                       const fc::sha256& recipient_commitment );
    }
 
 } } // fc::pq
@@ -250,6 +367,27 @@ namespace fc {
 
    namespace raw {
       namespace detail {
+         /// Strict varint reader for PQ wire types: rejects overlong (non-canonical)
+         /// encodings and values above 32 bits, so that every value has exactly one
+         /// encoding (no malleability). fc::unsigned_int itself is left unchanged because
+         /// historical data depends on it.
+         template<typename Stream>
+         uint32_t unpack_canonical_varint32( Stream& s )
+         {
+            uint64_t v = 0;
+            unsigned shift = 0, count = 0;
+            uint8_t b = 0;
+            do {
+               s.read( reinterpret_cast<char*>( &b ), 1 );
+               FC_ASSERT( ++count <= 5, "Varint too long" );
+               v |= uint64_t( b & 0x7f ) << shift;
+               shift += 7;
+            } while( b & 0x80 );
+            FC_ASSERT( count == 1 || b != 0, "Non-canonical varint" );
+            FC_ASSERT( v <= 0xffffffffULL, "Varint out of range" );
+            return static_cast<uint32_t>( v );
+         }
+
          /// Writes scheme id, length and data.
          template<typename Stream>
          void pack_pq( Stream& s, fc::pq::scheme sch, const std::vector<char>& data )
@@ -272,13 +410,69 @@ namespace fc {
             sch = static_cast<fc::pq::scheme>( id );
             const auto& info = fc::pq::get_scheme_info( sch );
             const uint32_t expected = is_signature ? info.signature_size : info.public_key_size;
-            fc::unsigned_int len;
-            fc::raw::unpack( s, len );
-            FC_ASSERT( len.value == expected, "Invalid length ${l} for ${n}, expected ${e}",
-                       ("l",len.value)("n",info.name)("e",expected) );
+            const uint32_t len = unpack_canonical_varint32( s );
+            FC_ASSERT( len == expected, "Invalid length ${l} for ${n}, expected ${e}",
+                       ("l",len)("n",info.name)("e",expected) );
             data.resize( expected );
             s.read( data.data(), expected );
          }
+      }
+
+      template<typename Stream>
+      void pack( Stream& s, const fc::pq::hybrid::component_ciphertext& c, uint32_t _max_depth )
+      {
+         FC_ASSERT( _max_depth > 0 );
+         FC_ASSERT( fc::pq::hybrid::is_supported( c.id ) && c.data.size() == fc::pq::hybrid::ciphertext_size( c.id ),
+                    "Invalid hybrid KEM ciphertext" );
+         const uint8_t id = static_cast<uint8_t>( c.id );
+         s.write( reinterpret_cast<const char*>( &id ), 1 );
+         s.write( c.data.data(), c.data.size() );   // fixed size per component: no length prefix
+      }
+
+      template<typename Stream>
+      void unpack( Stream& s, fc::pq::hybrid::component_ciphertext& c, uint32_t _max_depth )
+      {
+         FC_ASSERT( _max_depth > 0 );
+         uint8_t id = 0;
+         s.read( reinterpret_cast<char*>( &id ), 1 );
+         const auto comp = static_cast<fc::pq::hybrid::component>( id );
+         FC_ASSERT( fc::pq::hybrid::is_supported( comp ), "Unsupported hybrid KEM component ${id}", ("id",id) );
+         c.id = comp;
+         c.data.resize( fc::pq::hybrid::ciphertext_size( comp ) );
+         s.read( c.data.data(), c.data.size() );
+      }
+
+      template<typename Stream>
+      void pack( Stream& s, const fc::pq::hybrid::sealed_message& m, uint32_t _max_depth )
+      {
+         FC_ASSERT( _max_depth > 0 );
+         FC_ASSERT( !m.kem_ciphertexts.empty() && m.kem_ciphertexts.size() <= 3 );
+         fc::raw::pack( s, fc::unsigned_int( static_cast<uint32_t>( m.kem_ciphertexts.size() ) ) );
+         for( const auto& c : m.kem_ciphertexts )
+            fc::raw::pack( s, c, _max_depth - 1 );
+         fc::raw::pack( s, m.ciphertext, _max_depth - 1 );
+         s.write( reinterpret_cast<const char*>( m.tag.data() ), m.tag.size() );
+      }
+
+      template<typename Stream>
+      void unpack( Stream& s, fc::pq::hybrid::sealed_message& m, uint32_t _max_depth )
+      {
+         FC_ASSERT( _max_depth > 0 );
+         const uint32_t count = detail::unpack_canonical_varint32( s );
+         FC_ASSERT( count >= 1 && count <= 3, "Invalid number of hybrid KEM components" );
+         m.kem_ciphertexts.resize( count );
+         for( size_t i = 0; i < count; ++i )
+         {
+            fc::raw::unpack( s, m.kem_ciphertexts[i], _max_depth - 1 );
+            FC_ASSERT( i == 0 || m.kem_ciphertexts[i - 1].id < m.kem_ciphertexts[i].id,
+                       "Hybrid KEM components must be unique and in ascending order" );
+         }
+         const uint32_t len = detail::unpack_canonical_varint32( s );
+         FC_ASSERT( len < MAX_ARRAY_ALLOC_SIZE, "Hybrid message too large" );
+         m.ciphertext.resize( len );
+         if( len > 0 )
+            s.read( m.ciphertext.data(), len );
+         s.read( reinterpret_cast<char*>( m.tag.data() ), m.tag.size() );
       }
 
       template<typename Stream>
@@ -323,5 +517,8 @@ namespace fc {
 FC_REFLECT_ENUM( fc::pq::scheme, (unknown)(ml_dsa_65)(ml_dsa_87)(slh_dsa_sha2_128s)(slh_dsa_sha2_128f)
                                  (slh_dsa_sha2_192s)(slh_dsa_shake_256s) )
 FC_REFLECT_ENUM( fc::pq::family, (lattice)(hash_based) )
+FC_REFLECT_ENUM( fc::pq::hybrid::component, (ecdh_secp256k1)(ml_kem_1024)(hqc_128) )
+FC_REFLECT_TYPENAME( fc::pq::hybrid::component_ciphertext )
+FC_REFLECT_TYPENAME( fc::pq::hybrid::sealed_message )
 FC_REFLECT_TYPENAME( fc::pq::public_key )
 FC_REFLECT_TYPENAME( fc::pq::signature )

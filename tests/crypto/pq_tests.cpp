@@ -14,8 +14,10 @@
 #include <fc/io/raw.hpp>
 #include <fc/variant.hpp>
 
+#include <openssl/bn.h>
 #include <openssl/core_names.h>
 #include <openssl/evp.h>
+#include <openssl/kdf.h>
 #include <openssl/params.h>
 
 #include <fstream>
@@ -585,6 +587,19 @@ BOOST_AUTO_TEST_CASE( raw_serialization )
       BOOST_CHECK_THROW( fc::raw::unpack<signature>( std::vector<char>( sig_bytes.begin(), sig_bytes.end() - 1 ) ),
                          fc::exception );
 
+      // Overlong (non-canonical) length varint is rejected: same value, other encoding
+      {
+         std::vector<char> overlong;
+         overlong.push_back( pk_bytes[0] );
+         const uint32_t len = get_scheme_info( s ).public_key_size;
+         std::vector<char> canonical = fc::raw::pack( fc::unsigned_int( len ) );
+         canonical.back() |= '\x80';
+         canonical.push_back( '\x00' );
+         overlong.insert( overlong.end(), canonical.begin(), canonical.end() );
+         overlong.insert( overlong.end(), key.get_public_key().data().begin(), key.get_public_key().data().end() );
+         BOOST_CHECK_THROW( fc::raw::unpack<public_key>( overlong ), fc::exception );
+      }
+
       // A public key encoding is not a valid signature encoding
       BOOST_CHECK_THROW( fc::raw::unpack<signature>( pk_bytes ), fc::exception );
 
@@ -636,6 +651,282 @@ BOOST_AUTO_TEST_CASE( kem_round_trip )
    BOOST_CHECK_THROW( kem::encapsulate( std::vector<char>( kem::public_key_size, '\xff' ) ), fc::exception );
    BOOST_CHECK_THROW( key.decapsulate( std::vector<char>( kem::ciphertext_size + 1 ) ), fc::exception );
    BOOST_CHECK_THROW( kem::private_key().decapsulate( enc.ciphertext ), fc::exception );
+}
+
+
+// ---------------------------------------------------------------------------------------
+// ECDSA canary
+// ---------------------------------------------------------------------------------------
+namespace {
+   /// Independent check with OpenSSL BIGNUM: is x the x-coordinate of a secp256k1 point?
+   bool on_secp256k1( const unsigned char* x32 )
+   {
+      std::unique_ptr<BN_CTX, decltype(&BN_CTX_free)> ctx( BN_CTX_new(), &BN_CTX_free );
+      BIGNUM* p = nullptr;
+      BOOST_REQUIRE( BN_hex2bn( &p, "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F" ) );
+      std::unique_ptr<BIGNUM, decltype(&BN_free)> pp( p, &BN_free ), x( BN_bin2bn( x32, 32, nullptr ), &BN_free ),
+         rhs( BN_new(), &BN_free ), seven( BN_new(), &BN_free ), y( BN_new(), &BN_free );
+      if( BN_cmp( x.get(), p ) >= 0 )
+         return false;
+      BN_set_word( seven.get(), 7 );
+      BN_mod_sqr( rhs.get(), x.get(), p, ctx.get() );
+      BN_mod_mul( rhs.get(), rhs.get(), x.get(), p, ctx.get() );
+      BN_mod_add( rhs.get(), rhs.get(), seven.get(), p, ctx.get() );
+      // p = 3 mod 4: y = rhs^((p+1)/4); a square root exists iff y^2 == rhs.
+      std::unique_ptr<BIGNUM, decltype(&BN_free)> e( BN_dup( p ), &BN_free ), y2( BN_new(), &BN_free );
+      BN_add_word( e.get(), 1 );
+      BN_rshift( e.get(), e.get(), 2 );
+      BN_mod_exp( y.get(), rhs.get(), e.get(), p, ctx.get() );
+      BN_mod_sqr( y2.get(), y.get(), p, ctx.get() );
+      return BN_cmp( y2.get(), rhs.get() ) == 0;
+   }
+}
+
+BOOST_AUTO_TEST_CASE( ecdsa_canary )
+{
+   for( const std::string seed : { "BitShares PQ canary 2026", "other seed", "" } )
+   {
+      const auto key = ecdsa_canary_public_key( seed );
+      BOOST_CHECK( key.valid() );
+      BOOST_CHECK( key == ecdsa_canary_public_key( seed ) );
+      const auto data = key.serialize();
+      BOOST_CHECK_EQUAL( data[0], 0x02 );
+      // x must be the hash for the first counter that gives a curve point.
+      bool found = false;
+      for( uint32_t counter = 0; counter < 1024 && !found; ++counter )
+      {
+         const auto x = fc::sha256::hash( "BTS-PQ-CANARY/secp256k1/" + seed + "/" + std::to_string( counter ) );
+         const auto* xb = reinterpret_cast<const unsigned char*>( x.data() );
+         if( on_secp256k1( xb ) )
+         {
+            BOOST_CHECK( std::equal( data.begin() + 1, data.end(), xb ) );
+            found = true;
+         }
+      }
+      BOOST_CHECK( found );
+   }
+   BOOST_CHECK( ecdsa_canary_public_key( "a" ) != ecdsa_canary_public_key( "b" ) );
+   // The canary key round-trips through the standard ECDSA key encoding.
+   const auto k = ecdsa_canary_public_key( "BitShares PQ canary 2026" );
+   BOOST_CHECK( fc::ecc::public_key::from_base58( k.to_base58() ) == k );
+}
+
+// ---------------------------------------------------------------------------------------
+// Hybrid KEM
+// ---------------------------------------------------------------------------------------
+namespace {
+   hybrid::private_key fixed_hybrid_key( bool with_ecdh )
+   {
+      std::array<unsigned char, kem::keygen_seed_size> seed;
+      for( size_t i = 0; i < seed.size(); ++i ) seed[i] = static_cast<unsigned char>( 0xA0 + i );
+      fc::optional<fc::ecc::private_key> ecdh;
+      if( with_ecdh )
+         ecdh = fc::ecc::private_key::regenerate( digest_of( "hybrid recipient ecdh" ) );
+      return hybrid::private_key::from_parts( ecdh, kem::private_key::from_seed( seed ) );
+   }
+
+   std::vector<char> str_bytes( const std::string& s ) { return std::vector<char>( s.begin(), s.end() ); }
+}
+
+BOOST_AUTO_TEST_CASE( hybrid_components )
+{
+   BOOST_CHECK( hybrid::is_supported( hybrid::component::ecdh_secp256k1 ) );
+   BOOST_CHECK( hybrid::is_supported( hybrid::component::ml_kem_1024 ) );
+   BOOST_CHECK( !hybrid::is_supported( hybrid::component::hqc_128 ) );   // reserved until standardised
+   BOOST_CHECK( !hybrid::is_supported( static_cast<hybrid::component>( 0 ) ) );
+   BOOST_CHECK_EQUAL( hybrid::ciphertext_size( hybrid::component::ecdh_secp256k1 ), 33u );
+   BOOST_CHECK_EQUAL( hybrid::ciphertext_size( hybrid::component::ml_kem_1024 ), 1568u );
+   BOOST_CHECK_THROW( hybrid::ciphertext_size( hybrid::component::hqc_128 ), fc::exception );
+}
+
+BOOST_AUTO_TEST_CASE( hybrid_round_trip )
+{
+   for( bool with_ecdh : { true, false } )
+   {
+      BOOST_TEST_CONTEXT( "with_ecdh=" << with_ecdh )
+      {
+         const auto key = hybrid::private_key::generate( with_ecdh );
+         const auto pk = key.get_public_key();
+         BOOST_CHECK_EQUAL( pk.components().size(), with_ecdh ? 2u : 1u );
+
+         const auto enc = hybrid::encapsulate( pk );
+         BOOST_CHECK( hybrid::decapsulate( key, enc.ciphertexts ) == enc.key );
+         BOOST_CHECK( !( hybrid::encapsulate( pk ).key == enc.key ) );
+
+         const auto plaintext = str_bytes( "transfer memo: invoice 42" );
+         const auto aad = str_bytes( "from:alice to:bob v2" );
+         const auto sealed = hybrid::seal( pk, plaintext, aad );
+         BOOST_CHECK( sealed.ciphertext != plaintext );
+         BOOST_CHECK( hybrid::open( key, sealed, aad ) == plaintext );
+
+         // Empty plaintext and empty AAD
+         const auto empty = hybrid::seal( pk, {}, {} );
+         BOOST_CHECK( hybrid::open( key, empty, {} ).empty() );
+
+         // Wrong AAD, modified ciphertext, tag or KEM ciphertext: rejected
+         BOOST_CHECK_THROW( hybrid::open( key, sealed, str_bytes( "from:mallory to:bob v2" ) ), fc::exception );
+         auto bad = sealed; bad.ciphertext[0] ^= 1;
+         BOOST_CHECK_THROW( hybrid::open( key, bad, aad ), fc::exception );
+         bad = sealed; bad.tag[15] ^= 1;
+         BOOST_CHECK_THROW( hybrid::open( key, bad, aad ), fc::exception );
+         bad = sealed; bad.kem_ciphertexts.back().data[100] ^= 1;   // ML-KEM implicit rejection -> wrong K
+         BOOST_CHECK_THROW( hybrid::open( key, bad, aad ), fc::exception );
+
+         // Wrong recipient
+         BOOST_CHECK_THROW( hybrid::open( hybrid::private_key::generate( with_ecdh ), sealed, aad ), fc::exception );
+
+         // Serialization round trip
+         const auto packed = fc::raw::pack( sealed );
+         const auto unpacked = fc::raw::unpack<hybrid::sealed_message>( packed );
+         BOOST_CHECK( hybrid::open( key, unpacked, aad ) == plaintext );
+      }
+   }
+}
+
+BOOST_AUTO_TEST_CASE( hybrid_rejects_downgrade_and_malformed )
+{
+   const auto key = fixed_hybrid_key( true );
+   const auto pk = key.get_public_key();
+   const auto enc = hybrid::encapsulate( pk );
+   BOOST_REQUIRE_EQUAL( enc.ciphertexts.size(), 2u );
+
+   // Stripping the ECDH component (or the ML-KEM component) is refused.
+   BOOST_CHECK_THROW( hybrid::decapsulate( key, { enc.ciphertexts[1] } ), fc::exception );
+   BOOST_CHECK_THROW( hybrid::decapsulate( key, { enc.ciphertexts[0] } ), fc::exception );
+   // Wrong order, duplicates, or an extra component
+   BOOST_CHECK_THROW( hybrid::decapsulate( key, { enc.ciphertexts[1], enc.ciphertexts[0] } ), fc::exception );
+   BOOST_CHECK_THROW( hybrid::decapsulate( key, { enc.ciphertexts[1], enc.ciphertexts[1] } ), fc::exception );
+   BOOST_CHECK_THROW( hybrid::decapsulate( key, { enc.ciphertexts[0], enc.ciphertexts[1], enc.ciphertexts[1] } ),
+                      fc::exception );
+   // A message with ECDH sent to a key without ECDH
+   BOOST_CHECK_THROW( hybrid::decapsulate( fixed_hybrid_key( false ), enc.ciphertexts ), fc::exception );
+
+   // Invalid ephemeral point (x with no curve point; prefix 0x05)
+   auto bad = enc.ciphertexts;
+   std::fill( bad[0].data.begin() + 1, bad[0].data.end(), '\xff' );
+   BOOST_CHECK_THROW( hybrid::decapsulate( key, bad ), fc::exception );
+   bad = enc.ciphertexts;
+   bad[0].data[0] = 0x05;
+   BOOST_CHECK_THROW( hybrid::decapsulate( key, bad ), fc::exception );
+   // Wrong sizes
+   bad = enc.ciphertexts;
+   bad[1].data.pop_back();
+   BOOST_CHECK_THROW( hybrid::decapsulate( key, bad ), fc::exception );
+
+   // A public key without ML-KEM is refused.
+   hybrid::public_key classical_only;
+   classical_only.ecdh = pk.ecdh;
+   BOOST_CHECK_THROW( hybrid::encapsulate( classical_only ), fc::exception );
+   BOOST_CHECK_THROW( classical_only.commitment(), fc::exception );
+   hybrid::public_key invalid_mlkem = pk;
+   std::fill( invalid_mlkem.mlkem.begin(), invalid_mlkem.mlkem.end(), '\xff' );
+   BOOST_CHECK_THROW( hybrid::encapsulate( invalid_mlkem ), fc::exception );
+
+   // Serialization: unknown or reserved component, bad counts
+   const auto packed = fc::raw::pack( hybrid::seal( pk, str_bytes( "x" ), {} ) );
+   auto p = packed;
+   BOOST_REQUIRE_EQUAL( p[0], 2 );          // two components
+   p[1] = static_cast<char>( hybrid::component::hqc_128 );
+   BOOST_CHECK_THROW( fc::raw::unpack<hybrid::sealed_message>( p ), fc::exception );
+   p = packed; p[1] = 0x7f;
+   BOOST_CHECK_THROW( fc::raw::unpack<hybrid::sealed_message>( p ), fc::exception );
+   p = packed; p[0] = 0;
+   BOOST_CHECK_THROW( fc::raw::unpack<hybrid::sealed_message>( p ), fc::exception );
+   p = packed; p[0] = 4;
+   BOOST_CHECK_THROW( fc::raw::unpack<hybrid::sealed_message>( p ), fc::exception );
+   // Duplicate component (found by fuzz_pq_unpack): ECDH twice
+   {
+      hybrid::sealed_message dup = fc::raw::unpack<hybrid::sealed_message>( packed );
+      dup.kem_ciphertexts[1] = dup.kem_ciphertexts[0];
+      BOOST_CHECK_THROW( fc::raw::unpack<hybrid::sealed_message>( fc::raw::pack( dup ) ), fc::exception );
+   }
+   // Overlong varint for the component count: 0x82 0x00 instead of 0x02
+   p = packed;
+   p[0] = '\x82';
+   p.insert( p.begin() + 1, '\x00' );
+   BOOST_CHECK_THROW( fc::raw::unpack<hybrid::sealed_message>( p ), fc::exception );
+   BOOST_CHECK_THROW( fc::raw::unpack<hybrid::sealed_message>( std::vector<char>( packed.begin(), packed.end() - 1 ) ),
+                      fc::exception );
+}
+
+BOOST_AUTO_TEST_CASE( hybrid_combiner_independent_check )
+{
+   // Recompute K from the plan's formula with independent code: the recipient's ECDH via
+   // fc::ecc, ML-KEM decapsulation via OpenSSL, HKDF-SHA-512 via OpenSSL directly.
+   const auto key = fixed_hybrid_key( true );
+   const auto pk = key.get_public_key();
+   std::array<unsigned char, 32> m;
+   for( size_t i = 0; i < m.size(); ++i ) m[i] = static_cast<unsigned char>( i * 7 );
+   const auto enc = detail::hybrid_encapsulate_derand( pk, digest_of( "ephemeral" ), m );
+
+   // ECDH: shared secret = SHA-512(x of r * E)
+   fc::ecc::public_key_data eph;
+   std::copy( enc.ciphertexts[0].data.begin(), enc.ciphertexts[0].data.end(), eph.begin() );
+   const auto ss_ecdh = key.ecdh()->get_shared_secret( fc::ecc::public_key( eph ) );
+
+   // ML-KEM via OpenSSL, same key seed
+   std::array<unsigned char, kem::keygen_seed_size> seed;
+   for( size_t i = 0; i < seed.size(); ++i ) seed[i] = static_cast<unsigned char>( 0xA0 + i );
+   auto ossl = openssl_key_from_seed( "ML-KEM-1024", OSSL_PKEY_PARAM_ML_KEM_SEED, bytes( seed.begin(), seed.end() ) );
+   pctx_ptr dctx( EVP_PKEY_CTX_new_from_pkey( nullptr, ossl.get(), nullptr ), &EVP_PKEY_CTX_free );
+   BOOST_REQUIRE_EQUAL( EVP_PKEY_decapsulate_init( dctx.get(), nullptr ), 1 );
+   bytes ss_mlkem( 32 );
+   size_t ss_len = 32;
+   const bytes ct = to_bytes( enc.ciphertexts[1].data );
+   BOOST_REQUIRE_EQUAL( EVP_PKEY_decapsulate( dctx.get(), ss_mlkem.data(), &ss_len, ct.data(), ct.size() ), 1 );
+
+   // Recipient commitment = SHA3-256("BTS-KEM-v2/PK" || 0x01 || ecdh pk || 0x02 || mlkem pk)
+   std::vector<char> pkbuf = str_bytes( "BTS-KEM-v2/PK" );
+   pkbuf.push_back( 1 );
+   const auto ecdh_pub = pk.ecdh->serialize();
+   pkbuf.insert( pkbuf.end(), ecdh_pub.begin(), ecdh_pub.end() );
+   pkbuf.push_back( 2 );
+   pkbuf.insert( pkbuf.end(), pk.mlkem.begin(), pk.mlkem.end() );
+   bytes commitment( 32 );
+   unsigned int clen = 32;
+   BOOST_REQUIRE_EQUAL( EVP_Digest( pkbuf.data(), pkbuf.size(), commitment.data(), &clen, EVP_sha3_256(), nullptr ), 1 );
+   BOOST_CHECK( std::equal( commitment.begin(), commitment.end(),
+                            reinterpret_cast<const unsigned char*>( pk.commitment().data() ) ) );
+
+   bytes ikm( reinterpret_cast<const unsigned char*>( ss_ecdh.data() ),
+              reinterpret_cast<const unsigned char*>( ss_ecdh.data() ) + 64 );
+   ikm.insert( ikm.end(), ss_mlkem.begin(), ss_mlkem.end() );
+   bytes info = { 'B', 'T', 'S', '-', 'K', 'E', 'M', '-', 'v', '2' };
+   for( const auto& c : enc.ciphertexts )
+   {
+      info.push_back( static_cast<unsigned char>( c.id ) );
+      info.insert( info.end(), c.data.begin(), c.data.end() );
+   }
+   info.insert( info.end(), commitment.begin(), commitment.end() );
+
+   std::unique_ptr<EVP_KDF, decltype(&EVP_KDF_free)> kdf( EVP_KDF_fetch( nullptr, "HKDF", nullptr ), &EVP_KDF_free );
+   std::unique_ptr<EVP_KDF_CTX, decltype(&EVP_KDF_CTX_free)> kctx( EVP_KDF_CTX_new( kdf.get() ), &EVP_KDF_CTX_free );
+   char md[] = "SHA512";
+   OSSL_PARAM params[] = {
+      OSSL_PARAM_construct_utf8_string( OSSL_KDF_PARAM_DIGEST, md, 0 ),
+      OSSL_PARAM_construct_octet_string( OSSL_KDF_PARAM_KEY, ikm.data(), ikm.size() ),
+      OSSL_PARAM_construct_octet_string( OSSL_KDF_PARAM_INFO, info.data(), info.size() ),
+      OSSL_PARAM_construct_end()
+   };
+   bytes expected( 64 );
+   BOOST_REQUIRE_EQUAL( EVP_KDF_derive( kctx.get(), expected.data(), expected.size(), params ), 1 );
+   BOOST_CHECK( std::equal( expected.begin(), expected.end(), enc.key.begin() ) );
+
+   // And the recipient derives the same K.
+   BOOST_CHECK( hybrid::decapsulate( key, enc.ciphertexts ) == enc.key );
+
+   // Pinned known answer: guards the format against accidental changes.
+   BOOST_CHECK_EQUAL( fc::to_hex( reinterpret_cast<const char*>( enc.key.data() ), 64 ),
+                      "9fdb787d765485af57d3cf1e109cf2a810bed37ccc877da4f8355f7978cd8e3d"
+                      "6ad0ea8b000f5224dd460f99e813b684c26f997a757fb67b976a96ef4855b253" );
+}
+
+BOOST_AUTO_TEST_CASE( no_verifier_disagreement_in_normal_build )
+{
+#ifndef FC_PQ_FAULT_INJECTION
+   // All signatures above were checked by both verifiers; none may have disagreed.
+   BOOST_CHECK_EQUAL( verifier_disagreement_count(), 0u );
+#endif
 }
 
 BOOST_AUTO_TEST_SUITE_END()

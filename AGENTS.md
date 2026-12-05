@@ -14,7 +14,12 @@ Guidance for AI coding agents working in this repository (bitshares-fc).
   `scripts/build-openssl-pq.sh <prefix>` and configure with `-DOPENSSL_ROOT_DIR=<prefix>`.
   Consensus builds add `-DFC_PQ_REQUIRE_PINNED_OPENSSL=ON`.
 - Post-quantum tests: `make pq_test && tests/pq_test` (NIST ACVP vectors and OpenSSL
-  cross-checks). Known unrelated failures in `all_tests` without network access:
+  cross-checks). Assurance builds (separate build directories, never for nodes):
+  `-DFC_SANITIZE=address,undefined`, `-DFC_BUILD_FUZZERS=ON` (Clang),
+  `-DFC_PQ_CT_TESTING=ON` (run `pq_ct_test` under valgrind) and
+  `-DFC_PQ_FAULT_INJECTION=ON` (`pq_fault_test`); see `POST_QUANTUM.md` and
+  `.github/workflows/pq-assurance.yml`. Every change to `src/crypto/pq*` must pass all of
+  them. Known unrelated failures in `all_tests` without network access:
   `websocket_test`, `websocket_test_with_proxy_header`, `api_tests/login_test`,
   `api_tests/optionals_test`.
 - Never modify files under `vendor/mldsa-native`, `vendor/mlkem-native` or

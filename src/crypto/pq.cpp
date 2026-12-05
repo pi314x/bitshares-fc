@@ -22,8 +22,12 @@
 #include <openssl/rand.h>
 
 #include <algorithm>
+#include <atomic>
 #include <limits>
 #include <memory>
+
+#include <secp256k1.h>
+#include "_elliptic_impl_priv.hpp"   // fc::ecc::detail::_get_context() (secp256k1)
 
 #include "pq_vendor_config.h"
 
@@ -41,6 +45,10 @@
 
 #if OPENSSL_VERSION_NUMBER < 0x30500000L
 #error "fc::pq requires OpenSSL >= 3.5"
+#endif
+
+#if defined(FC_PQ_FAULT_INJECTION) && defined(FC_PQ_CONSENSUS_BUILD)
+#error "FC_PQ_FAULT_INJECTION must never be enabled in a consensus build"
 #endif
 
 namespace fc { namespace pq {
@@ -135,6 +143,12 @@ namespace {
 
    const unsigned char* uchar( const std::vector<char>& v )
    { return reinterpret_cast<const unsigned char*>( v.data() ); }
+
+   std::atomic<uint64_t> g_disagreements{ 0 };
+
+#ifdef FC_PQ_FAULT_INJECTION
+   std::atomic<int> g_fault{ 0 };
+#endif
 
 } // anonymous namespace
 
@@ -363,13 +377,22 @@ bool public_key::verify( const fc::sha256& digest, const signature& sig )const
    if( !valid() || !sig.valid() || sig.get_scheme() != _scheme )
       return false;
    const auto* msg = reinterpret_cast<const unsigned char*>( digest.data() );
-   const bool primary = detail::primary_verify( _scheme, uchar( _data ), _data.size(), msg, 32,
-                                                nullptr, 0, uchar( sig.data() ), sig.data().size() );
+   bool primary = detail::primary_verify( _scheme, uchar( _data ), _data.size(), msg, 32,
+                                          nullptr, 0, uchar( sig.data() ), sig.data().size() );
 #ifdef FC_PQ_DUAL_VERIFY
-   const bool secondary = detail::openssl_verify( _scheme, uchar( _data ), _data.size(), msg, 32,
-                                                  nullptr, 0, uchar( sig.data() ), sig.data().size() );
+   bool secondary = detail::openssl_verify( _scheme, uchar( _data ), _data.size(), msg, 32,
+                                            nullptr, 0, uchar( sig.data() ), sig.data().size() );
+#ifdef FC_PQ_FAULT_INJECTION
+   switch( static_cast<testing::verifier_fault>( g_fault.load() ) )
+   {
+      case testing::verifier_fault::flip_primary: primary = !primary;     break;
+      case testing::verifier_fault::flip_openssl: secondary = !secondary; break;
+      default: break;
+   }
+#endif
    if( primary != secondary )
    {
+      ++g_disagreements;
       // A disagreement means a bug or an attack. The signature is treated as invalid
       // on every node (deterministic), and the event must be reported.
       elog( "Post-quantum verifier disagreement for ${n}: primary=${p} openssl=${o} digest=${d}",
@@ -519,6 +542,37 @@ public_key canary_public_key( scheme s, const std::string& published_seed )
    return public_key( s, std::vector<char>( out.begin(), out.end() ) );
 }
 
+uint64_t verifier_disagreement_count() { return g_disagreements.load(); }
+
+#ifdef FC_PQ_FAULT_INJECTION
+namespace testing {
+void set_verifier_fault( verifier_fault f )
+{
+   wlog( "fc::pq fault injection active: ${f}", ("f",static_cast<int>( f )) );
+   g_fault.store( static_cast<int>( f ) );
+}
+}
+#endif
+
+fc::ecc::public_key ecdsa_canary_public_key( const std::string& published_seed )
+{
+   for( uint32_t counter = 0; counter < 1024; ++counter )
+   {
+      const std::string input = "BTS-PQ-CANARY/secp256k1/" + published_seed + "/" + std::to_string( counter );
+      const fc::sha256 x = fc::sha256::hash( input );
+      fc::ecc::public_key_data data;
+      data[0] = 0x02;
+      std::copy( reinterpret_cast<const unsigned char*>( x.data() ),
+                 reinterpret_cast<const unsigned char*>( x.data() ) + 32, data.begin() + 1 );
+      // Accepts only x < p with x^3 + 7 a square mod p, i.e. a point on the curve.
+      if( secp256k1_ec_pubkey_verify( fc::ecc::detail::_get_context(), data.data(),
+                                      static_cast<int>( data.size() ) ) == 1 )
+         return fc::ecc::public_key( data );
+   }
+   // Each try succeeds with probability ~1/2; 1024 failures do not happen in practice.
+   FC_THROW_EXCEPTION( fc::assert_exception, "No canary point found" );
+}
+
 // ---------------------------------------------------------------------------------------
 // ML-KEM-1024
 // ---------------------------------------------------------------------------------------
@@ -577,6 +631,276 @@ encapsulation encapsulate( const std::vector<char>& public_key )
 }
 
 } // namespace kem
+
+// ---------------------------------------------------------------------------------------
+// Hybrid KEM (plan section 4.2)
+// ---------------------------------------------------------------------------------------
+namespace hybrid {
+
+bool is_supported( component c )
+{
+   return c == component::ecdh_secp256k1 || c == component::ml_kem_1024;
+}
+
+size_t ciphertext_size( component c )
+{
+   switch( c )
+   {
+      case component::ecdh_secp256k1: return 33;
+      case component::ml_kem_1024:    return kem::ciphertext_size;
+      default: FC_THROW_EXCEPTION( fc::assert_exception, "Unsupported hybrid KEM component ${c}",
+                                   ("c",static_cast<uint32_t>( c )) );
+   }
+}
+
+std::vector<component> public_key::components()const
+{
+   std::vector<component> result;
+   if( ecdh.valid() )
+      result.push_back( component::ecdh_secp256k1 );
+   result.push_back( component::ml_kem_1024 );
+   return result;
+}
+
+namespace {
+   void check_public_key( const public_key& pk )
+   {
+      FC_ASSERT( pk.mlkem.size() == kem::public_key_size, "Hybrid key needs an ML-KEM-1024 component" );
+      if( pk.ecdh.valid() )
+         FC_ASSERT( pk.ecdh->valid(), "Empty ECDH component" );
+   }
+}
+
+fc::sha256 public_key::commitment()const
+{
+   check_public_key( *this );
+   std::vector<char> buf;
+   const std::string label = "BTS-KEM-v2/PK";
+   buf.insert( buf.end(), label.begin(), label.end() );
+   if( ecdh.valid() )
+   {
+      buf.push_back( static_cast<char>( component::ecdh_secp256k1 ) );
+      const auto data = ecdh->serialize();
+      buf.insert( buf.end(), data.begin(), data.end() );
+   }
+   buf.push_back( static_cast<char>( component::ml_kem_1024 ) );
+   buf.insert( buf.end(), mlkem.begin(), mlkem.end() );
+   return sha3_256( buf.data(), buf.size() );
+}
+
+private_key private_key::generate( bool with_ecdh )
+{
+   private_key k;
+   if( with_ecdh )
+      k._ecdh = fc::ecc::private_key::generate();
+   k._mlkem = kem::private_key::generate();
+   return k;
+}
+
+private_key private_key::from_parts( const fc::optional<fc::ecc::private_key>& ecdh, const kem::private_key& mlkem )
+{
+   FC_ASSERT( mlkem.valid(), "Hybrid key needs an ML-KEM-1024 component" );
+   private_key k;
+   k._ecdh = ecdh;
+   k._mlkem = mlkem;
+   return k;
+}
+
+public_key private_key::get_public_key()const
+{
+   FC_ASSERT( _mlkem.valid(), "Empty hybrid private key" );
+   public_key pk;
+   if( _ecdh.valid() )
+      pk.ecdh = _ecdh->get_public_key();
+   pk.mlkem = _mlkem.get_public_key();
+   return pk;
+}
+
+} // namespace hybrid
+
+namespace detail {
+
+hybrid::key_type hybrid_combine( const std::vector<std::pair<hybrid::component, std::vector<unsigned char>>>& shared_secrets,
+                                 const std::vector<hybrid::component_ciphertext>& ciphertexts,
+                                 const fc::sha256& recipient_commitment )
+{
+   FC_ASSERT( !shared_secrets.empty() && shared_secrets.size() == ciphertexts.size() );
+   std::vector<unsigned char> ikm;
+   std::string info = "BTS-KEM-v2";
+   for( size_t i = 0; i < ciphertexts.size(); ++i )
+   {
+      FC_ASSERT( shared_secrets[i].first == ciphertexts[i].id );
+      FC_ASSERT( i == 0 || ciphertexts[i - 1].id < ciphertexts[i].id, "Components must be in ascending order" );
+      ikm.insert( ikm.end(), shared_secrets[i].second.begin(), shared_secrets[i].second.end() );
+      info.push_back( static_cast<char>( ciphertexts[i].id ) );
+      info.append( ciphertexts[i].data.begin(), ciphertexts[i].data.end() );
+   }
+   info.append( recipient_commitment.data(), recipient_commitment.data_size() );
+   auto out = hkdf_sha512( ikm.data(), ikm.size(), info, hybrid::key_size );
+   OPENSSL_cleanse( ikm.data(), ikm.size() );
+   hybrid::key_type k;
+   std::copy( out.begin(), out.end(), k.begin() );
+   OPENSSL_cleanse( out.data(), out.size() );
+   return k;
+}
+
+hybrid::encapsulation hybrid_encapsulate_derand( const hybrid::public_key& recipient,
+                                                 const fc::sha256& ecdh_ephemeral_secret,
+                                                 const std::array<unsigned char, 32>& mlkem_m )
+{
+   hybrid::check_public_key( recipient );
+   std::vector<std::pair<hybrid::component, std::vector<unsigned char>>> secrets;
+   hybrid::encapsulation enc;
+   if( recipient.ecdh.valid() )
+   {
+      const auto eph = fc::ecc::private_key::regenerate( ecdh_ephemeral_secret );
+      const auto eph_pub = eph.get_public_key().serialize();
+      const fc::sha512 ss = eph.get_shared_secret( *recipient.ecdh );
+      secrets.emplace_back( hybrid::component::ecdh_secp256k1,
+                            std::vector<unsigned char>( reinterpret_cast<const unsigned char*>( ss.data() ),
+                                                        reinterpret_cast<const unsigned char*>( ss.data() ) + 64 ) );
+      enc.ciphertexts.push_back( { hybrid::component::ecdh_secp256k1,
+                                   std::vector<char>( eph_pub.begin(), eph_pub.end() ) } );
+   }
+   const std::vector<unsigned char> pk( recipient.mlkem.begin(), recipient.mlkem.end() );
+   FC_ASSERT( mlkem_check_public_key( pk ), "Invalid ML-KEM public key" );
+   std::vector<unsigned char> ct, ss;
+   mlkem_encaps_derand( pk, mlkem_m.data(), ct, ss );
+   secrets.emplace_back( hybrid::component::ml_kem_1024, ss );
+   OPENSSL_cleanse( ss.data(), ss.size() );
+   enc.ciphertexts.push_back( { hybrid::component::ml_kem_1024, std::vector<char>( ct.begin(), ct.end() ) } );
+
+   enc.key = hybrid_combine( secrets, enc.ciphertexts, recipient.commitment() );
+   for( auto& s : secrets )
+      OPENSSL_cleanse( s.second.data(), s.second.size() );
+   return enc;
+}
+
+} // namespace detail
+
+namespace hybrid {
+
+encapsulation encapsulate( const public_key& recipient )
+{
+   fc::sha256 eph;
+   std::array<unsigned char, 32> m;
+   random_bytes( reinterpret_cast<unsigned char*>( eph.data() ), eph.data_size() );
+   random_bytes( m.data(), m.size() );
+   auto enc = detail::hybrid_encapsulate_derand( recipient, eph, m );
+   OPENSSL_cleanse( eph.data(), eph.data_size() );
+   OPENSSL_cleanse( m.data(), m.size() );
+   return enc;
+}
+
+key_type decapsulate( const private_key& recipient, const std::vector<component_ciphertext>& ciphertexts )
+{
+   const public_key own = recipient.get_public_key();
+   const auto expected = own.components();
+   FC_ASSERT( ciphertexts.size() == expected.size(), "Hybrid KEM components do not match the recipient key" );
+   std::vector<std::pair<component, std::vector<unsigned char>>> secrets;
+   for( size_t i = 0; i < ciphertexts.size(); ++i )
+   {
+      const auto& c = ciphertexts[i];
+      FC_ASSERT( c.id == expected[i], "Hybrid KEM components do not match the recipient key" );
+      FC_ASSERT( c.data.size() == ciphertext_size( c.id ), "Invalid hybrid KEM ciphertext size" );
+      if( c.id == component::ecdh_secp256k1 )
+      {
+         fc::ecc::public_key_data data;
+         std::copy( c.data.begin(), c.data.end(), data.begin() );
+         FC_ASSERT( secp256k1_ec_pubkey_verify( fc::ecc::detail::_get_context(), data.data(),
+                                                static_cast<int>( data.size() ) ) == 1,
+                    "Invalid ephemeral ECDH key" );
+         const fc::sha512 ss = recipient.ecdh()->get_shared_secret( fc::ecc::public_key( data ) );
+         secrets.emplace_back( c.id, std::vector<unsigned char>( reinterpret_cast<const unsigned char*>( ss.data() ),
+                                                                 reinterpret_cast<const unsigned char*>( ss.data() ) + 64 ) );
+      }
+      else
+      {
+         const fc::sha256 ss = recipient.mlkem().decapsulate( c.data );   // implicit rejection
+         secrets.emplace_back( c.id, std::vector<unsigned char>( reinterpret_cast<const unsigned char*>( ss.data() ),
+                                                                 reinterpret_cast<const unsigned char*>( ss.data() ) + 32 ) );
+      }
+   }
+   auto k = detail::hybrid_combine( secrets, ciphertexts, own.commitment() );
+   for( auto& s : secrets )
+      OPENSSL_cleanse( s.second.data(), s.second.size() );
+   return k;
+}
+
+namespace {
+   using cipher_ctx_ptr = std::unique_ptr<EVP_CIPHER_CTX, decltype(&EVP_CIPHER_CTX_free)>;
+
+   cipher_ctx_ptr gcm_init( bool encrypt, const key_type& k )
+   {
+      cipher_ctx_ptr ctx( EVP_CIPHER_CTX_new(), &EVP_CIPHER_CTX_free );
+      FC_ASSERT( ctx );
+      const unsigned char* key = k.data();
+      const unsigned char* nonce = k.data() + aes_key_size;
+      if( encrypt )
+         FC_ASSERT( EVP_EncryptInit_ex2( ctx.get(), EVP_aes_256_gcm(), key, nonce, nullptr ) == 1 );
+      else
+         FC_ASSERT( EVP_DecryptInit_ex2( ctx.get(), EVP_aes_256_gcm(), key, nonce, nullptr ) == 1 );
+      return ctx;
+   }
+
+   void gcm_aad( EVP_CIPHER_CTX* ctx, const std::vector<char>& aad, bool encrypt )
+   {
+      if( aad.empty() )
+         return;
+      int len = 0;
+      FC_ASSERT( aad.size() <= static_cast<size_t>( std::numeric_limits<int>::max() ) );
+      const int rc = encrypt ? EVP_EncryptUpdate( ctx, nullptr, &len, uchar( aad ), static_cast<int>( aad.size() ) )
+                             : EVP_DecryptUpdate( ctx, nullptr, &len, uchar( aad ), static_cast<int>( aad.size() ) );
+      FC_ASSERT( rc == 1 );
+   }
+}
+
+sealed_message seal( const public_key& recipient, const std::vector<char>& plaintext, const std::vector<char>& aad )
+{
+   FC_ASSERT( plaintext.size() <= static_cast<size_t>( std::numeric_limits<int>::max() ) );
+   auto enc = encapsulate( recipient );
+   sealed_message m;
+   m.kem_ciphertexts = std::move( enc.ciphertexts );
+   auto ctx = gcm_init( true, enc.key );
+   gcm_aad( ctx.get(), aad, true );
+   m.ciphertext.resize( plaintext.size() );
+   int len = 0, total = 0;
+   if( !plaintext.empty() )
+   {
+      FC_ASSERT( EVP_EncryptUpdate( ctx.get(), reinterpret_cast<unsigned char*>( m.ciphertext.data() ), &len,
+                                    uchar( plaintext ), static_cast<int>( plaintext.size() ) ) == 1 );
+      total = len;
+   }
+   unsigned char final_block[16];
+   FC_ASSERT( EVP_EncryptFinal_ex( ctx.get(), final_block, &len ) == 1 && len == 0 );
+   FC_ASSERT( static_cast<size_t>( total ) == plaintext.size() );
+   FC_ASSERT( EVP_CIPHER_CTX_ctrl( ctx.get(), EVP_CTRL_GCM_GET_TAG, tag_size, m.tag.data() ) == 1 );
+   return m;
+}
+
+std::vector<char> open( const private_key& recipient, const sealed_message& msg, const std::vector<char>& aad )
+{
+   FC_ASSERT( msg.ciphertext.size() <= static_cast<size_t>( std::numeric_limits<int>::max() ) );
+   const auto k = decapsulate( recipient, msg.kem_ciphertexts );
+   auto ctx = gcm_init( false, k );
+   gcm_aad( ctx.get(), aad, false );
+   std::vector<char> plaintext( msg.ciphertext.size() );
+   int len = 0;
+   if( !msg.ciphertext.empty() )
+      FC_ASSERT( EVP_DecryptUpdate( ctx.get(), reinterpret_cast<unsigned char*>( plaintext.data() ), &len,
+                                    uchar( msg.ciphertext ), static_cast<int>( msg.ciphertext.size() ) ) == 1 );
+   auto tag = msg.tag;
+   FC_ASSERT( EVP_CIPHER_CTX_ctrl( ctx.get(), EVP_CTRL_GCM_SET_TAG, tag_size, tag.data() ) == 1 );
+   unsigned char final_block[16];
+   if( EVP_DecryptFinal_ex( ctx.get(), final_block, &len ) != 1 )
+   {
+      OPENSSL_cleanse( plaintext.data(), plaintext.size() );
+      FC_THROW_EXCEPTION( fc::assert_exception, "Hybrid message authentication failed" );
+   }
+   return plaintext;
+}
+
+} // namespace hybrid
 
 } } // fc::pq
 

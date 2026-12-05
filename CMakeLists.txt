@@ -14,6 +14,24 @@ else( "${CMAKE_CXX_COMPILER_ID}" MATCHES "^(Apple)?Clang|GNU$" )
 endif( "${CMAKE_CXX_COMPILER_ID}" MATCHES "^(Apple)?Clang|GNU$" )
 
 MESSAGE(STATUS "Configuring project fc located in: ${CMAKE_CURRENT_SOURCE_DIR}")
+
+# --- Assurance builds (see POST_QUANTUM.md). None of them is for production nodes. ---
+# FC_SANITIZE: comma-separated -fsanitize list, e.g. "address,undefined".
+set( FC_SANITIZE "" CACHE STRING "Build with these sanitizers (e.g. address,undefined)" )
+# FC_BUILD_FUZZERS: libFuzzer targets in tests/fuzz (Clang only). Instruments all of fc.
+OPTION( FC_BUILD_FUZZERS "Build libFuzzer targets (requires Clang)" OFF )
+if( FC_SANITIZE )
+  message( STATUS "Sanitizers: ${FC_SANITIZE}" )
+  add_compile_options( -fsanitize=${FC_SANITIZE} -fno-omit-frame-pointer -fno-sanitize-recover=all )
+  set( CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -fsanitize=${FC_SANITIZE}" )
+  set( CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -fsanitize=${FC_SANITIZE}" )
+endif()
+if( FC_BUILD_FUZZERS )
+  if( NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang" )
+    message( FATAL_ERROR "FC_BUILD_FUZZERS requires Clang (libFuzzer)" )
+  endif()
+  add_compile_options( -fsanitize=fuzzer-no-link )
+endif()
 SET( CMAKE_AUTOMOC OFF )
 
 # Setup module path to make visible used CMake extensions
@@ -172,7 +190,13 @@ endif()
 # OpenSSL is the second, independent PQ verifier. All consensus nodes must use the same
 # pinned release, so that a behaviour change in another OpenSSL version cannot split the chain.
 set( FC_PQ_OPENSSL_PINNED_VERSION "3.5.10" CACHE STRING "OpenSSL release pinned for PQ dual verification" )
-OPTION( FC_PQ_REQUIRE_PINNED_OPENSSL "Fail the build unless OpenSSL is exactly the pinned release" OFF )
+OPTION( FC_PQ_REQUIRE_PINNED_OPENSSL "Fail the build unless OpenSSL is exactly the pinned release (consensus builds)" OFF )
+# Test-only builds; refused together with FC_PQ_REQUIRE_PINNED_OPENSSL (consensus builds).
+OPTION( FC_PQ_FAULT_INJECTION "Test build: allow forcing a PQ verifier to fail (never for nodes)" OFF )
+OPTION( FC_PQ_CT_TESTING "Test build: valgrind constant-time annotations in the PQ code" OFF )
+if( FC_PQ_REQUIRE_PINNED_OPENSSL AND ( FC_PQ_FAULT_INJECTION OR FC_PQ_CT_TESTING OR FC_SANITIZE OR FC_BUILD_FUZZERS ) )
+  message( FATAL_ERROR "Test-only options cannot be combined with FC_PQ_REQUIRE_PINNED_OPENSSL (consensus build)" )
+endif()
 if( NOT OPENSSL_VERSION VERSION_EQUAL FC_PQ_OPENSSL_PINNED_VERSION )
   if( FC_PQ_REQUIRE_PINNED_OPENSSL )
     message( FATAL_ERROR "OpenSSL ${OPENSSL_VERSION} found, but ${FC_PQ_OPENSSL_PINNED_VERSION} is required "
@@ -203,6 +227,12 @@ target_include_directories( fc_pq_vendor PRIVATE
                             ${FC_PQ_VENDOR_DIR}/mldsa-native/mldsa
                             ${FC_PQ_VENDOR_DIR}/mlkem-native/mlkem
                             ${FC_PQ_VENDOR_DIR}/slhdsa-c )
+if( FC_PQ_CT_TESTING )
+  find_path( VALGRIND_INCLUDE_DIR valgrind/memcheck.h REQUIRED )
+  target_include_directories( fc_pq_vendor PRIVATE ${VALGRIND_INCLUDE_DIR} )
+  target_compile_definitions( fc_pq_vendor PRIVATE MLD_CONFIG_CT_TESTING_ENABLED MLK_CONFIG_CT_TESTING_ENABLED
+                                                   SLH_CONFIG_CT_TESTING_ENABLED )
+endif()
 if( MSVC )
   set_source_files_properties( ${FC_PQ_SLHDSA_SOURCES} PROPERTIES COMPILE_FLAGS
                                "/FI${CMAKE_CURRENT_SOURCE_DIR}/src/crypto/pq/slh_namespace.h" )
@@ -398,6 +428,13 @@ target_include_directories(fc
   )
 if( FC_PQ_DUAL_VERIFY )
   target_compile_definitions( fc PRIVATE FC_PQ_DUAL_VERIFY=1 )
+endif()
+if( FC_PQ_REQUIRE_PINNED_OPENSSL )
+  target_compile_definitions( fc PRIVATE FC_PQ_CONSENSUS_BUILD=1 )
+endif()
+if( FC_PQ_FAULT_INJECTION )
+  message( WARNING "FC_PQ_FAULT_INJECTION is ON: test build, never run a node with it" )
+  target_compile_definitions( fc PUBLIC FC_PQ_FAULT_INJECTION=1 )
 endif()
 
 IF(NOT WIN32)
