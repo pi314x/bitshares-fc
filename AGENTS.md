@@ -19,7 +19,9 @@ Guidance for AI coding agents working in this repository (bitshares-fc).
   `-DFC_PQ_CT_TESTING=ON` (run `pq_ct_test` under valgrind) and
   `-DFC_PQ_FAULT_INJECTION=ON` (`pq_fault_test`); see `POST_QUANTUM.md` and
   `.github/workflows/pq-assurance.yml`. Every change to `src/crypto/pq*` must pass all of
-  them. Known unrelated failures in `all_tests` without network access:
+  them, plus `tests/pq_timing_test` (timing leaks) and the pinned determinism digest in
+  `pq_test`. If an intended format change alters a pinned known answer, say so explicitly
+  in the commit message. Known unrelated failures in `all_tests` without network access:
   `websocket_test`, `websocket_test_with_proxy_header`, `api_tests/login_test`,
   `api_tests/optionals_test`.
 - Never modify files under `vendor/mldsa-native`, `vendor/mlkem-native` or

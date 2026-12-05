@@ -929,4 +929,152 @@ BOOST_AUTO_TEST_CASE( no_verifier_disagreement_in_normal_build )
 #endif
 }
 
+BOOST_AUTO_TEST_CASE( hybrid_key_derivation_and_serialization )
+{
+   const std::vector<char> master( 64, 'M' );
+   const auto a = hybrid::private_key::derive( master, "memo", 0 );
+   const auto b = hybrid::private_key::derive( master, "memo", 0 );
+   BOOST_CHECK( fc::raw::pack( a.get_public_key() ) == fc::raw::pack( b.get_public_key() ) );
+   BOOST_CHECK( fc::raw::pack( a.get_public_key() ) != fc::raw::pack( hybrid::private_key::derive( master, "memo", 1 ).get_public_key() ) );
+   BOOST_CHECK( fc::raw::pack( a.get_public_key() ) != fc::raw::pack( hybrid::private_key::derive( master, "node", 0 ).get_public_key() ) );
+   BOOST_CHECK_THROW( hybrid::private_key::derive( std::vector<char>( 16, 'x' ), "memo", 0 ), fc::exception );
+
+   for( bool with_ecdh : { true, false } )
+   {
+      const auto pk = hybrid::private_key::derive( master, "memo", 0, with_ecdh ).get_public_key();
+      const auto packed = fc::raw::pack( pk );
+      BOOST_CHECK_EQUAL( packed.size(), with_ecdh ? 1u + 34u + 1569u : 1u + 1569u );
+      const auto pk2 = fc::raw::unpack<hybrid::public_key>( packed );
+      BOOST_CHECK( pk2.commitment() == pk.commitment() );
+      // A message sealed to the unpacked key opens with the derived private key.
+      const auto sealed = hybrid::seal( pk2, str_bytes( "hello" ), {} );
+      BOOST_CHECK( hybrid::open( hybrid::private_key::derive( master, "memo", 0, with_ecdh ), sealed, {} ) == str_bytes( "hello" ) );
+      auto bad = packed; bad[0] = 3;
+      BOOST_CHECK_THROW( fc::raw::unpack<hybrid::public_key>( bad ), fc::exception );
+      bad = packed; bad[1] = 9;
+      BOOST_CHECK_THROW( fc::raw::unpack<hybrid::public_key>( bad ), fc::exception );
+   }
+}
+
+// ---------------------------------------------------------------------------------------
+// Constant-time ECDH, Argon2id light profile
+// ---------------------------------------------------------------------------------------
+BOOST_AUTO_TEST_CASE( ecdh_constant_time_matches_legacy )
+{
+   for( int i = 0; i < 20; ++i )
+   {
+      const auto a = fc::ecc::private_key::generate();
+      const auto b = fc::ecc::private_key::generate();
+      const auto ss = ecdh_shared_secret( a, b.get_public_key() );
+      BOOST_CHECK( ss == a.get_shared_secret( b.get_public_key() ) );   // same value as the legacy function
+      BOOST_CHECK( ss == ecdh_shared_secret( b, a.get_public_key() ) );
+   }
+   fc::ecc::public_key_data bad;
+   bad[0] = 0x02;
+   std::fill( bad.begin() + 1, bad.end(), 0xff );   // x >= p: not a point
+   BOOST_CHECK_THROW( ecdh_shared_secret( fc::ecc::private_key::generate(), fc::ecc::public_key( bad ) ), fc::exception );
+   BOOST_CHECK_THROW( ecdh_shared_secret( fc::ecc::private_key::generate(), fc::ecc::public_key() ), fc::exception );
+}
+
+BOOST_AUTO_TEST_CASE( argon2id_rfc9106_vector )
+{
+   // RFC 9106, section 5.3 (Argon2id test vector)
+   const auto tag = detail::argon2id( bytes( 32, 0x01 ), bytes( 16, 0x02 ), bytes( 8, 0x03 ), bytes( 12, 0x04 ),
+                                      3, 32, 4, 32 );
+   BOOST_CHECK_EQUAL( fc::to_hex( reinterpret_cast<const char*>( tag.data() ), tag.size() ),
+                      "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659" );
+   BOOST_CHECK_THROW( detail::argon2id( bytes( 8, 1 ), bytes( 7, 2 ), {}, {}, 3, 32, 1, 32 ), fc::exception );
+}
+
+BOOST_AUTO_TEST_CASE( light_profile_password_rules )
+{
+   BOOST_CHECK_LT( estimate_password_entropy_bits( "" ), 1.0 );
+   BOOST_CHECK_LT( estimate_password_entropy_bits( "password123" ), light_profile_min_password_bits );
+   BOOST_CHECK_LT( estimate_password_entropy_bits( std::string( 64, 'a' ) ), light_profile_min_password_bits );
+   BOOST_CHECK_LT( estimate_password_entropy_bits( "abababababababababababababababab" ), light_profile_min_password_bits );
+   BOOST_CHECK_GE( estimate_password_entropy_bits( "correct horse battery staple violin 7 meadow" ),
+                   light_profile_min_password_bits );
+
+   const std::string strong = "Tq7#vL2!pX9@mW4$kR8&zN3^";
+   argon2id_params min_params;
+   min_params.memory_kib = argon2id_min_memory_kib;
+   min_params.iterations = argon2id_min_iterations;
+   min_params.lanes = 4;
+
+   BOOST_CHECK_THROW( light_profile_master_seed( "password123", "alice", min_params ), fc::exception );
+   argon2id_params weak = min_params;
+   weak.memory_kib = 64 * 1024;
+   BOOST_CHECK_THROW( light_profile_master_seed( strong, "alice", weak ), fc::exception );
+   weak = min_params;
+   weak.iterations = 1;
+   BOOST_CHECK_THROW( light_profile_master_seed( strong, "alice", weak ), fc::exception );
+   BOOST_CHECK_THROW( light_profile_master_seed( strong, "", min_params ), fc::exception );
+
+   const auto seed = light_profile_master_seed( strong, "alice", min_params );
+   BOOST_CHECK_EQUAL( seed.size(), 64u );
+   BOOST_CHECK( seed == light_profile_master_seed( strong, "alice", min_params ) );
+   BOOST_CHECK( seed != light_profile_master_seed( strong, "bob", min_params ) );   // account name is the salt
+   // Usable with the normal derivation
+   const auto k = private_key::from_seed( scheme::ml_dsa_65, derive_seed( seed, scheme::ml_dsa_65, "active", 0 ) );
+   BOOST_CHECK( k.valid() );
+}
+
+// ---------------------------------------------------------------------------------------
+// Cross-architecture determinism
+// ---------------------------------------------------------------------------------------
+BOOST_AUTO_TEST_CASE( cross_architecture_determinism_digest )
+{
+   // Hash of every deterministic output: key generation, deterministic signatures, ML-KEM,
+   // hybrid KEM, commitments, canaries and derivation. CI runs this on x86-64 and ARM64; any
+   // difference between architectures (or compilers) changes the digest.
+   std::vector<char> all;
+   auto add = [&all]( const void* p, size_t n ) {
+      all.insert( all.end(), static_cast<const char*>( p ), static_cast<const char*>( p ) + n );
+   };
+   const bytes msg( 32, 0x5a );
+   for( auto s : supported_schemes() )
+   {
+      const auto key = private_key::from_seed( s, digest_of( "determinism" ) );
+      add( key.get_public_key().data().data(), key.get_public_key().data().size() );
+      const auto c = key.get_public_key().commitment();
+      add( c.data(), c.size() );
+      if( s == scheme::ml_dsa_65 || s == scheme::ml_dsa_87 )
+      {
+         bytes pk, sk;
+         const bytes xi( 32, 0x33 );
+         detail::mldsa_keygen_internal( s, xi.data(), pk, sk );
+         const auto sig = detail::primary_sign( s, sk, msg, {}, nullptr );   // deterministic variant
+         add( sig.data(), sig.size() );
+      }
+      else if( s == scheme::slh_dsa_sha2_128f )
+      {
+         bytes pk, sk, n( 16, 0x44 );
+         detail::slhdsa_keygen_internal( s, n, n, n, pk, sk );
+         const auto sig = detail::primary_sign( s, sk, msg, {}, nullptr );
+         add( sig.data(), sig.size() );
+      }
+      const auto canary = canary_public_key( s, "determinism" );
+      add( canary.data().data(), canary.data().size() );
+   }
+   {
+      bytes seed( 64, 0x66 ), pk, sk, ct, ss, m( 32, 0x77 );
+      detail::mlkem_keygen_derand( seed.data(), pk, sk );
+      detail::mlkem_encaps_derand( pk, m.data(), ct, ss );
+      add( pk.data(), pk.size() ); add( ct.data(), ct.size() ); add( ss.data(), ss.size() );
+   }
+   {
+      const auto key = fixed_hybrid_key( true );
+      std::array<unsigned char, 32> m{};
+      const auto enc = detail::hybrid_encapsulate_derand( key.get_public_key(), digest_of( "eph" ), m );
+      add( enc.key.data(), enc.key.size() );
+   }
+   const auto ecdsa_canary = ecdsa_canary_public_key( "determinism" ).serialize();
+   add( ecdsa_canary.data(), ecdsa_canary.size() );
+   const auto ds = derive_seed( std::vector<char>( 32, 'd' ), scheme::slh_dsa_sha2_128s, "owner", 7 );
+   add( ds.data(), 32 );
+
+   BOOST_CHECK_EQUAL( fc::sha256::hash( all.data(), all.size() ).str(),
+                      "cff7bb507b0735e1de3028963f1501f619e661362bc1ba89b5bb98fe40dfb8aa" );
+}
+
 BOOST_AUTO_TEST_SUITE_END()

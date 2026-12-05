@@ -18,11 +18,15 @@
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
 #include <openssl/kdf.h>
+#include <openssl/bn.h>
+#include <openssl/param_build.h>
 #include <openssl/params.h>
 #include <openssl/rand.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
+#include <set>
 #include <limits>
 #include <memory>
 
@@ -544,6 +548,132 @@ public_key canary_public_key( scheme s, const std::string& published_seed )
 
 uint64_t verifier_disagreement_count() { return g_disagreements.load(); }
 
+namespace {
+   using pkey_ptr = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
+
+   /// secp256k1 EVP_PKEY from a compressed public key and, optionally, the secret scalar.
+   pkey_ptr secp256k1_pkey( const fc::ecc::public_key_data& pub, const fc::sha256* secret )
+   {
+      std::unique_ptr<OSSL_PARAM_BLD, decltype(&OSSL_PARAM_BLD_free)> bld( OSSL_PARAM_BLD_new(), &OSSL_PARAM_BLD_free );
+      std::unique_ptr<BIGNUM, decltype(&BN_clear_free)> priv( nullptr, &BN_clear_free );
+      FC_ASSERT( bld );
+      FC_ASSERT( OSSL_PARAM_BLD_push_utf8_string( bld.get(), OSSL_PKEY_PARAM_GROUP_NAME, "secp256k1", 0 ) == 1 );
+      FC_ASSERT( OSSL_PARAM_BLD_push_octet_string( bld.get(), OSSL_PKEY_PARAM_PUB_KEY, pub.data(), pub.size() ) == 1 );
+      if( secret != nullptr )
+      {
+         priv.reset( BN_secure_new() );
+         FC_ASSERT( priv && BN_bin2bn( reinterpret_cast<const unsigned char*>( secret->data() ), 32, priv.get() ) );
+         BN_set_flags( priv.get(), BN_FLG_CONSTTIME );
+         FC_ASSERT( OSSL_PARAM_BLD_push_BN( bld.get(), OSSL_PKEY_PARAM_PRIV_KEY, priv.get() ) == 1 );
+      }
+      std::unique_ptr<OSSL_PARAM, decltype(&OSSL_PARAM_free)> params( OSSL_PARAM_BLD_to_param( bld.get() ),
+                                                                            &OSSL_PARAM_free );
+      std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> ctx( EVP_PKEY_CTX_new_from_name( nullptr, "EC", nullptr ),
+                                                                       &EVP_PKEY_CTX_free );
+      FC_ASSERT( params && ctx && EVP_PKEY_fromdata_init( ctx.get() ) == 1 );
+      EVP_PKEY* key = nullptr;
+      FC_ASSERT( EVP_PKEY_fromdata( ctx.get(), &key, secret ? EVP_PKEY_KEYPAIR : EVP_PKEY_PUBLIC_KEY, params.get() ) == 1,
+                 "Invalid secp256k1 key" );
+      return pkey_ptr( key, &EVP_PKEY_free );
+   }
+}
+
+fc::sha512 ecdh_shared_secret( const fc::ecc::private_key& own, const fc::ecc::public_key& peer )
+{
+   FC_ASSERT( peer.valid(), "Empty ECDH peer key" );
+   const auto peer_data = peer.serialize();
+   FC_ASSERT( secp256k1_ec_pubkey_verify( fc::ecc::detail::_get_context(), peer_data.data(),
+                                          static_cast<int>( peer_data.size() ) ) == 1, "Invalid ECDH peer key" );
+   fc::sha256 secret = own.get_secret();
+   auto own_key = secp256k1_pkey( own.get_public_key().serialize(), &secret );
+   OPENSSL_cleanse( secret.data(), secret.data_size() );
+   auto peer_key = secp256k1_pkey( peer_data, nullptr );
+
+   std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> ctx( EVP_PKEY_CTX_new_from_pkey( nullptr, own_key.get(), nullptr ),
+                                                                    &EVP_PKEY_CTX_free );
+   FC_ASSERT( ctx && EVP_PKEY_derive_init( ctx.get() ) == 1 );
+   FC_ASSERT( EVP_PKEY_derive_set_peer_ex( ctx.get(), peer_key.get(), 1 ) == 1, "Invalid ECDH peer key" );
+   unsigned char x[32];
+   size_t len = sizeof( x );
+   FC_ASSERT( EVP_PKEY_derive( ctx.get(), x, &len ) == 1 && len == 32, "ECDH failed" );
+   const fc::sha512 result = fc::sha512::hash( reinterpret_cast<const char*>( x ), 32 );
+   OPENSSL_cleanse( x, sizeof( x ) );
+   return result;
+}
+
+double estimate_password_entropy_bits( const std::string& password )
+{
+   bool lower = false, upper = false, digit = false, symbol = false, other = false;
+   std::set<unsigned char> distinct;
+   for( unsigned char c : password )
+   {
+      distinct.insert( c );
+      if( c >= 'a' && c <= 'z' )      lower = true;
+      else if( c >= 'A' && c <= 'Z' ) upper = true;
+      else if( c >= '0' && c <= '9' ) digit = true;
+      else if( c >= 0x20 && c < 0x7f ) symbol = true;
+      else                            other = true;
+   }
+   const double pool = ( lower ? 26 : 0 ) + ( upper ? 26 : 0 ) + ( digit ? 10 : 0 ) + ( symbol ? 33 : 0 )
+                       + ( other ? 128 : 0 );
+   if( pool <= 1 )
+      return 0;
+   const double effective_length = std::min<double>( password.size(), 2.0 * distinct.size() );
+   return effective_length * std::log2( pool );
+}
+
+namespace detail {
+std::vector<unsigned char> argon2id( const std::vector<unsigned char>& password, const std::vector<unsigned char>& salt,
+                                     const std::vector<unsigned char>& secret, const std::vector<unsigned char>& associated_data,
+                                     uint32_t iterations, uint32_t memory_kib, uint32_t lanes, size_t out_len )
+{
+   FC_ASSERT( salt.size() >= 8, "Argon2 salt must have at least 8 bytes" );
+   std::unique_ptr<EVP_KDF, decltype(&EVP_KDF_free)> kdf( EVP_KDF_fetch( nullptr, "ARGON2ID", nullptr ), &EVP_KDF_free );
+   FC_ASSERT( kdf, "OpenSSL ARGON2ID unavailable" );
+   std::unique_ptr<EVP_KDF_CTX, decltype(&EVP_KDF_CTX_free)> ctx( EVP_KDF_CTX_new( kdf.get() ), &EVP_KDF_CTX_free );
+   FC_ASSERT( ctx );
+   uint32_t threads = 1;   // lanes are computed sequentially; no OpenSSL thread pool needed
+   std::vector<OSSL_PARAM> params;
+   params.push_back( OSSL_PARAM_construct_octet_string( OSSL_KDF_PARAM_PASSWORD,
+                        const_cast<unsigned char*>( password.data() ), password.size() ) );
+   params.push_back( OSSL_PARAM_construct_octet_string( OSSL_KDF_PARAM_SALT,
+                        const_cast<unsigned char*>( salt.data() ), salt.size() ) );
+   if( !secret.empty() )
+      params.push_back( OSSL_PARAM_construct_octet_string( OSSL_KDF_PARAM_SECRET,
+                           const_cast<unsigned char*>( secret.data() ), secret.size() ) );
+   if( !associated_data.empty() )
+      params.push_back( OSSL_PARAM_construct_octet_string( OSSL_KDF_PARAM_ARGON2_AD,
+                           const_cast<unsigned char*>( associated_data.data() ), associated_data.size() ) );
+   params.push_back( OSSL_PARAM_construct_uint32( OSSL_KDF_PARAM_ITER, &iterations ) );
+   params.push_back( OSSL_PARAM_construct_uint32( OSSL_KDF_PARAM_ARGON2_MEMCOST, &memory_kib ) );
+   params.push_back( OSSL_PARAM_construct_uint32( OSSL_KDF_PARAM_ARGON2_LANES, &lanes ) );
+   params.push_back( OSSL_PARAM_construct_uint32( OSSL_KDF_PARAM_THREADS, &threads ) );
+   params.push_back( OSSL_PARAM_construct_end() );
+   std::vector<unsigned char> out( out_len );
+   FC_ASSERT( EVP_KDF_derive( ctx.get(), out.data(), out.size(), params.data() ) == 1, "Argon2id failed" );
+   return out;
+}
+}
+
+std::vector<char> light_profile_master_seed( const std::string& password, const std::string& account_name,
+                                             const argon2id_params& params )
+{
+   FC_ASSERT( params.memory_kib >= argon2id_min_memory_kib && params.iterations >= argon2id_min_iterations
+              && params.lanes >= 1 && params.lanes <= 16, "Argon2id parameters below the light-profile minimum" );
+   FC_ASSERT( estimate_password_entropy_bits( password ) >= light_profile_min_password_bits,
+              "Password too weak for the light profile (needs an estimated ${b} bits)",
+              ("b",light_profile_min_password_bits) );
+   FC_ASSERT( !account_name.empty(), "Account name required as salt" );
+   const std::string salt = "BTS-PQ-LIGHT/v1/" + account_name;
+   std::vector<unsigned char> pw( password.begin(), password.end() );
+   auto out = detail::argon2id( pw, std::vector<unsigned char>( salt.begin(), salt.end() ), {}, {},
+                                params.iterations, params.memory_kib, params.lanes, 64 );
+   OPENSSL_cleanse( pw.data(), pw.size() );
+   std::vector<char> seed( out.begin(), out.end() );
+   OPENSSL_cleanse( out.data(), out.size() );
+   return seed;
+}
+
 #ifdef FC_PQ_FAULT_INJECTION
 namespace testing {
 void set_verifier_fault( verifier_fault f )
@@ -706,6 +836,30 @@ private_key private_key::from_parts( const fc::optional<fc::ecc::private_key>& e
    return k;
 }
 
+private_key private_key::derive( const std::vector<char>& master_seed, const std::string& role,
+                                 uint32_t index, bool with_ecdh )
+{
+   FC_ASSERT( master_seed.size() >= 32, "Master seed must have at least 32 bytes" );
+   const std::string suffix = "/" + role + "/" + std::to_string( index );
+   private_key k;
+   if( with_ecdh )
+   {
+      auto ecdh = hkdf_sha512( uchar( master_seed ), master_seed.size(), "BTS-PQ/secp256k1-ECDH" + suffix, 32 );
+      fc::sha256 secret;
+      std::copy( ecdh.begin(), ecdh.end(), reinterpret_cast<unsigned char*>( secret.data() ) );
+      k._ecdh = fc::ecc::private_key::regenerate( secret );
+      OPENSSL_cleanse( ecdh.data(), ecdh.size() );
+      OPENSSL_cleanse( secret.data(), secret.data_size() );
+   }
+   auto seed = hkdf_sha512( uchar( master_seed ), master_seed.size(), "BTS-PQ/ML-KEM-1024" + suffix, 64 );
+   std::array<unsigned char, kem::keygen_seed_size> kseed;
+   std::copy( seed.begin(), seed.end(), kseed.begin() );
+   k._mlkem = kem::private_key::from_seed( kseed );
+   OPENSSL_cleanse( seed.data(), seed.size() );
+   OPENSSL_cleanse( kseed.data(), kseed.size() );
+   return k;
+}
+
 public_key private_key::get_public_key()const
 {
    FC_ASSERT( _mlkem.valid(), "Empty hybrid private key" );
@@ -755,7 +909,7 @@ hybrid::encapsulation hybrid_encapsulate_derand( const hybrid::public_key& recip
    {
       const auto eph = fc::ecc::private_key::regenerate( ecdh_ephemeral_secret );
       const auto eph_pub = eph.get_public_key().serialize();
-      const fc::sha512 ss = eph.get_shared_secret( *recipient.ecdh );
+      const fc::sha512 ss = ecdh_shared_secret( eph, *recipient.ecdh );   // constant time
       secrets.emplace_back( hybrid::component::ecdh_secp256k1,
                             std::vector<unsigned char>( reinterpret_cast<const unsigned char*>( ss.data() ),
                                                         reinterpret_cast<const unsigned char*>( ss.data() ) + 64 ) );
@@ -810,7 +964,7 @@ key_type decapsulate( const private_key& recipient, const std::vector<component_
          FC_ASSERT( secp256k1_ec_pubkey_verify( fc::ecc::detail::_get_context(), data.data(),
                                                 static_cast<int>( data.size() ) ) == 1,
                     "Invalid ephemeral ECDH key" );
-         const fc::sha512 ss = recipient.ecdh()->get_shared_secret( fc::ecc::public_key( data ) );
+         const fc::sha512 ss = ecdh_shared_secret( *recipient.ecdh(), fc::ecc::public_key( data ) );
          secrets.emplace_back( c.id, std::vector<unsigned char>( reinterpret_cast<const unsigned char*>( ss.data() ),
                                                                  reinterpret_cast<const unsigned char*>( ss.data() ) + 64 ) );
       }

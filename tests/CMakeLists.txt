@@ -78,6 +78,10 @@ if( FC_PQ_CT_TESTING )
     target_link_libraries( pq_ct_test fc )
 endif()
 
+# Statistical timing test (dudect method); run on quiet, dedicated hardware for best results.
+add_executable( pq_timing_test pq_timing/pq_timing_test.cpp )
+target_link_libraries( pq_timing_test fc )
+
 if( FC_BUILD_FUZZERS )
     foreach( fuzzer fuzz_pq_unpack fuzz_pq_verify_diff fuzz_mlkem_decaps_diff fuzz_hybrid_open fuzz_pq_variant )
         add_executable( ${fuzzer} fuzz/${fuzzer}.cpp )

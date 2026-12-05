@@ -39,13 +39,20 @@ Done:
     curve, even y).
   - `verifier_disagreement_count()`: number of dual-verification disagreements; node
     operators must alert on any non-zero value.
+  - `ecdh_shared_secret`: constant-time secp256k1 ECDH via OpenSSL (Montgomery ladder),
+    same output as the legacy `get_shared_secret`, which uses the variable-time
+    `secp256k1_ecmult` and leaks timing (measured; see below). The hybrid KEM uses the
+    constant-time version.
+  - `light_profile_master_seed`: Argon2id (RFC 9106, OpenSSL) with minimums of 256 MiB and
+    t = 3 and an 80-bit password entropy floor, salt `"BTS-PQ-LIGHT/v1/" || account`.
   - `fc::raw` and variant serialization with exact size checks before allocation. PQ wire
     types are parsed strictly: lengths and counts must be canonical varints, and hybrid
     components unique and ascending, so every value has exactly one encoding. (The first
     fuzzing run found that `fc::unsigned_int` accepts overlong varints; it is unchanged for
     historical data, but PQ types no longer use it for parsing.)
   - `kem::` ML-KEM-1024: keygen, encapsulation with the FIPS 203 key check, decapsulation.
-  - `hybrid::` the KEM combiner of core plan section 4.2 for memos and P2P:
+  - `hybrid::` the KEM combiner of core plan section 4.2 for memos and P2P (keys derivable from
+    the wallet master seed with `hybrid::private_key::derive`, wire format for hybrid public keys):
     secp256k1-ECDH (optional, dropped at the sunset) + ML-KEM-1024 (mandatory), with
     `K = HKDF-SHA-512(ss_ecdh || ss_mlkem, "BTS-KEM-v2" || (id || ct)... || pk commitment)`,
     and `seal` / `open` with AES-256-GCM (key and nonce from K, caller-supplied AAD).
@@ -81,6 +88,13 @@ Assurance builds (none of them is for a node; all are refused together with
 | `FC_BUILD_FUZZERS=ON` (Clang) | libFuzzer targets in `tests/fuzz/`: all deserializers, variant parsing, hybrid `open`, and **differential** targets that abort if the vendored code and OpenSSL disagree on a signature verification or an ML-KEM decapsulation | `tests/fuzz_<name> -max_total_time=300 <corpus dir>` |
 | `FC_PQ_CT_TESTING=ON` | Constant time: secret inputs are marked undefined for valgrind, which reports any branch or memory access that depends on them (ML-DSA keygen/sign, SLH-DSA keygen/sign, ML-KEM keygen/encaps/decaps incl. implicit rejection) | `valgrind --error-exitcode=1 tests/pq_ct_test` |
 | `FC_PQ_FAULT_INJECTION=ON` | The dual-verification rule: forcing either verifier to the wrong answer makes the signature invalid and is counted | `tests/pq_fault_test` |
+| (normal build) | Statistical timing test (dudect method, Welch t-test, \|t\| > 10 = leak) for ML-KEM decapsulation (valid vs invalid ciphertext; fixed vs random z), SLH-DSA signing and ECDH, with the legacy variable-time ECDH as positive control | `tests/pq_timing_test 20000` |
+| (normal build, ARM64) | Cross-architecture determinism: a pinned digest over all deterministic outputs must be identical on x86-64 and ARM64 | `tests/pq_test` |
+
+Measured locally (x86-64, 8000 samples per class): all constant-time targets |t| < 7; the
+legacy ECDH control |t| = 52–70. CI runs the timing test nightly on x86-64 and ARM64
+(`pq-nightly.yml`), together with 30 minutes of fuzzing per target on a persistent,
+minimised corpus. The audit package is in `AUDIT.md`.
 
 The constant-time check does not see variable-latency instructions (such as division on
 some CPUs) without a patched valgrind, and it does not cover OpenSSL's own code.
@@ -96,13 +110,12 @@ make fc pq_test && tests/pq_test
 
 Still open in fc:
 
-- HQC-128 in the hybrid KEM once NIST publishes the standard (the component id is reserved).
-- Continuous fuzzing (OSS-Fuzz or a long-running fuzz job) beyond the 2 minutes per
-  target in CI; cross-architecture (ARM64) CI.
-- Statistical timing measurements on real hardware (e.g. dudect) in addition to the
-  valgrind check.
-- Argon2id wrapper (light profile); FN-DSA once FIPS 206 is final.
-- External audit before HF-PQ1.
+- HQC-128 in the hybrid KEM: NIST has not yet published a draft standard (FIPS 207
+  expected); the component id is reserved.
+- OSS-Fuzz integration (needs acceptance by the OSS-Fuzz project).
+- Timing measurements on dedicated, quiet hardware in addition to shared CI runners.
+- FN-DSA once FIPS 206 is final.
+- The external audits themselves (two firms, see `AUDIT.md`).
 
 ## Planned work
 

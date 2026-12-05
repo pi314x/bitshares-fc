@@ -18,6 +18,7 @@
 #include <fc/container/zeroed_array.hpp>
 #include <fc/crypto/elliptic.hpp>
 #include <fc/crypto/sha256.hpp>
+#include <fc/crypto/sha512.hpp>
 #include <fc/exception/exception.hpp>
 #include <fc/io/raw_fwd.hpp>
 #include <fc/io/varint.hpp>
@@ -180,6 +181,43 @@ namespace fc { namespace pq {
    fc::sha256 sha3_256( const char* data, size_t size );
 
    /**
+    * Constant-time secp256k1 ECDH, returning SHA-512(x) exactly like
+    * fc::ecc::private_key::get_shared_secret. The legacy function multiplies with the
+    * variable-time secp256k1_ecmult (timing depends on the secret scalar); this one uses
+    * OpenSSL's constant-time Montgomery ladder. Throws for an invalid peer key.
+    */
+   fc::sha512 ecdh_shared_secret( const fc::ecc::private_key& own, const fc::ecc::public_key& peer );
+
+   /**
+    * Light profile only (plan section 6.12): password-derived master seed.
+    *
+    * Password-derived keys are forbidden for PQ authorities in general; the light profile
+    * allows them with strong stretching and a high-entropy minimum:
+    *   master_seed = Argon2id( password, salt = "BTS-PQ-LIGHT/v1/" || account_name,
+    *                           t, m, p, 64 bytes )             (RFC 9106)
+    * The result feeds derive_seed(). Weak passwords and parameters below the minimums
+    * are refused.
+    */
+   struct argon2id_params {
+      uint32_t memory_kib = 1024 * 1024;   ///< 1 GiB (RFC 9106 recommends 2 GiB at t = 1)
+      uint32_t iterations = 3;
+      uint32_t lanes      = 4;
+   };
+   constexpr uint32_t argon2id_min_memory_kib  = 256 * 1024;   ///< 256 MiB
+   constexpr uint32_t argon2id_min_iterations  = 3;
+   constexpr double   light_profile_min_password_bits = 80.0;
+
+   /**
+    * Conservative entropy estimate in bits: length (capped at twice the number of distinct
+    * characters, so repetitions do not count) times log2 of the character pool in use.
+    * This is a floor check only; wallets should add a dictionary-based strength meter.
+    */
+   double estimate_password_entropy_bits( const std::string& password );
+
+   std::vector<char> light_profile_master_seed( const std::string& password, const std::string& account_name,
+                                                const argon2id_params& params = argon2id_params() );
+
+   /**
     * Number of signatures on which the two independent verifiers disagreed since the process
     * started. Each disagreement is treated as an invalid signature and logged; node operators
     * must alert on any non-zero value (it means a bug in one implementation or an attack).
@@ -271,6 +309,11 @@ namespace fc { namespace pq {
             static private_key generate( bool with_ecdh = true );
             static private_key from_parts( const fc::optional<fc::ecc::private_key>& ecdh,
                                            const kem::private_key& mlkem );
+            /// Wallet derivation from the master seed (at least 32 bytes):
+            ///   ECDH secret  = HKDF-SHA-512( master, "BTS-PQ/secp256k1-ECDH/" || role || "/" || index, 32 )
+            ///   ML-KEM seed  = HKDF-SHA-512( master, "BTS-PQ/ML-KEM-1024/" || role || "/" || index, 64 )
+            static private_key derive( const std::vector<char>& master_seed, const std::string& role,
+                                       uint32_t index, bool with_ecdh = true );
             public_key get_public_key()const;
             const fc::optional<fc::ecc::private_key>& ecdh()const  { return _ecdh; }
             const kem::private_key&                   mlkem()const { return _mlkem; }
@@ -351,6 +394,13 @@ namespace fc { namespace pq {
       hybrid::encapsulation hybrid_encapsulate_derand( const hybrid::public_key& recipient,
                                                        const fc::sha256& ecdh_ephemeral_secret,
                                                        const std::array<unsigned char, 32>& mlkem_m );
+      /// Raw Argon2id (RFC 9106) without the light-profile minimums, for test vectors.
+      std::vector<unsigned char> argon2id( const std::vector<unsigned char>& password,
+                                           const std::vector<unsigned char>& salt,
+                                           const std::vector<unsigned char>& secret,
+                                           const std::vector<unsigned char>& associated_data,
+                                           uint32_t iterations, uint32_t memory_kib, uint32_t lanes,
+                                           size_t out_len );
       /// The combiner alone: K from the component shared secrets and ciphertexts.
       hybrid::key_type hybrid_combine( const std::vector<std::pair<hybrid::component, std::vector<unsigned char>>>& shared_secrets,
                                        const std::vector<hybrid::component_ciphertext>& ciphertexts,
@@ -442,6 +492,48 @@ namespace fc {
          s.read( c.data.data(), c.data.size() );
       }
 
+      /// Hybrid public key: count, then (component id || fixed-size key) in ascending order.
+      template<typename Stream>
+      void pack( Stream& s, const fc::pq::hybrid::public_key& pk, uint32_t _max_depth )
+      {
+         FC_ASSERT( _max_depth > 0 );
+         FC_ASSERT( pk.mlkem.size() == fc::pq::kem::public_key_size, "Hybrid key needs an ML-KEM-1024 component" );
+         const uint8_t count = pk.ecdh.valid() ? 2 : 1;
+         s.write( reinterpret_cast<const char*>( &count ), 1 );
+         if( pk.ecdh.valid() )
+         {
+            const uint8_t id = static_cast<uint8_t>( fc::pq::hybrid::component::ecdh_secp256k1 );
+            s.write( reinterpret_cast<const char*>( &id ), 1 );
+            const auto data = pk.ecdh->serialize();
+            s.write( reinterpret_cast<const char*>( data.data() ), data.size() );
+         }
+         const uint8_t id = static_cast<uint8_t>( fc::pq::hybrid::component::ml_kem_1024 );
+         s.write( reinterpret_cast<const char*>( &id ), 1 );
+         s.write( pk.mlkem.data(), pk.mlkem.size() );
+      }
+
+      template<typename Stream>
+      void unpack( Stream& s, fc::pq::hybrid::public_key& pk, uint32_t _max_depth )
+      {
+         FC_ASSERT( _max_depth > 0 );
+         uint8_t count = 0, id = 0;
+         s.read( reinterpret_cast<char*>( &count ), 1 );
+         FC_ASSERT( count == 1 || count == 2, "Invalid number of hybrid key components" );
+         pk = fc::pq::hybrid::public_key();
+         if( count == 2 )
+         {
+            s.read( reinterpret_cast<char*>( &id ), 1 );
+            FC_ASSERT( id == static_cast<uint8_t>( fc::pq::hybrid::component::ecdh_secp256k1 ), "Invalid hybrid key" );
+            fc::ecc::public_key_data data;
+            s.read( reinterpret_cast<char*>( data.data() ), data.size() );
+            pk.ecdh = fc::ecc::public_key( data );
+         }
+         s.read( reinterpret_cast<char*>( &id ), 1 );
+         FC_ASSERT( id == static_cast<uint8_t>( fc::pq::hybrid::component::ml_kem_1024 ), "Invalid hybrid key" );
+         pk.mlkem.resize( fc::pq::kem::public_key_size );
+         s.read( pk.mlkem.data(), pk.mlkem.size() );
+      }
+
       template<typename Stream>
       void pack( Stream& s, const fc::pq::hybrid::sealed_message& m, uint32_t _max_depth )
       {
@@ -520,5 +612,6 @@ FC_REFLECT_ENUM( fc::pq::family, (lattice)(hash_based) )
 FC_REFLECT_ENUM( fc::pq::hybrid::component, (ecdh_secp256k1)(ml_kem_1024)(hqc_128) )
 FC_REFLECT_TYPENAME( fc::pq::hybrid::component_ciphertext )
 FC_REFLECT_TYPENAME( fc::pq::hybrid::sealed_message )
+FC_REFLECT_TYPENAME( fc::pq::hybrid::public_key )
 FC_REFLECT_TYPENAME( fc::pq::public_key )
 FC_REFLECT_TYPENAME( fc::pq::signature )

@@ -10,6 +10,23 @@ env:
     libboost-chrono-dev libboost-test-dev libboost-context-dev libboost-regex-dev
     libboost-coroutine-dev libzstd-dev libbz2-dev liblzma-dev
 jobs:
+  arm64:
+    name: ARM64 build and pq_test (cross-architecture determinism)
+    runs-on: ubuntu-24.04-arm
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: recursive
+    - name: Install dependencies
+      run: sudo apt-get update && sudo apt-get install -y $DEPS
+    - uses: ./.github/actions/openssl-pq
+    - name: Build
+      run: |
+        cmake -S . -B _build -D CMAKE_BUILD_TYPE=Release -D OPENSSL_ROOT_DIR="$OPENSSL_PQ_ROOT"
+        make -j 4 -C _build pq_test
+    - name: Test (ACVP vectors and the pinned determinism digest must match x86-64)
+      run: _build/tests/pq_test -l test_suite
+
   sanitizers:
     name: ASan + UBSan (pq_test)
     runs-on: ubuntu-24.04

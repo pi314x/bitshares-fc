@@ -1,0 +1,101 @@
+name: Post-quantum nightly
+# Long-running assurance for fc::pq: continuous fuzzing with a persistent corpus and the
+# statistical timing test on x86-64 and ARM64. Runs every night and on demand.
+on:
+  schedule:
+    - cron: '17 2 * * *'
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: Seconds per fuzz target
+        default: '1800'
+env:
+  DEPS: >-
+    ccache libboost-thread-dev libboost-iostreams-dev libboost-date-time-dev
+    libboost-system-dev libboost-filesystem-dev libboost-program-options-dev
+    libboost-chrono-dev libboost-test-dev libboost-context-dev libboost-regex-dev
+    libboost-coroutine-dev libzstd-dev libbz2-dev liblzma-dev
+  FUZZ_SECONDS: ${{ github.event.inputs.fuzz_seconds || '1800' }}
+jobs:
+  fuzz:
+    name: Fuzz ${{ matrix.target }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [ fuzz_pq_unpack, fuzz_pq_verify_diff, fuzz_mlkem_decaps_diff, fuzz_hybrid_open, fuzz_pq_variant ]
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: recursive
+    - name: Install dependencies
+      run: sudo apt-get update && sudo apt-get install -y $DEPS clang libclang-rt-18-dev
+    - uses: ./.github/actions/openssl-pq
+    - name: Build
+      run: |
+        cmake -S . -B _build -D CMAKE_BUILD_TYPE=RelWithDebInfo \
+              -D CMAKE_C_COMPILER=clang -D CMAKE_CXX_COMPILER=clang++ \
+              -D OPENSSL_ROOT_DIR="$OPENSSL_PQ_ROOT" -D FC_SANITIZE=address,undefined \
+              -D FC_BUILD_FUZZERS=ON
+        make -j 2 -C _build ${{ matrix.target }}
+    - name: Restore corpus
+      uses: actions/cache/restore@v6
+      with:
+        path: corpus
+        key: pq-corpus-${{ matrix.target }}-${{ github.run_id }}
+        restore-keys: pq-corpus-${{ matrix.target }}-
+    - name: Fuzz
+      env:
+        ASAN_OPTIONS: detect_leaks=0
+      run: |
+        mkdir -p corpus
+        _build/tests/${{ matrix.target }} -max_total_time="$FUZZ_SECONDS" -timeout=60 \
+          -rss_limit_mb=4096 -print_final_stats=1 corpus
+    - name: Minimise and save corpus
+      if: always()
+      run: |
+        mkdir -p corpus_min
+        ASAN_OPTIONS=detect_leaks=0 _build/tests/${{ matrix.target }} -merge=1 corpus_min corpus || true
+        rm -rf corpus && mv corpus_min corpus
+    - uses: actions/cache/save@v6
+      if: always()
+      with:
+        path: corpus
+        key: pq-corpus-${{ matrix.target }}-${{ github.run_id }}
+    - name: Keep crashing inputs
+      if: failure()
+      uses: actions/upload-artifact@v6
+      with:
+        name: crash-${{ matrix.target }}
+        path: |
+          crash-*
+          timeout-*
+          oom-*
+
+  timing:
+    name: Timing-leak test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-24.04, ubuntu-24.04-arm ]
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: recursive
+    - name: Install dependencies
+      run: sudo apt-get update && sudo apt-get install -y $DEPS
+    - uses: ./.github/actions/openssl-pq
+    - name: Build
+      run: |
+        cmake -S . -B _build -D CMAKE_BUILD_TYPE=Release -D OPENSSL_ROOT_DIR="$OPENSSL_PQ_ROOT"
+        make -j 2 -C _build pq_timing_test
+    - name: Run (exit 1 = leak, exit 2 = inconclusive on a noisy runner)
+      run: |
+        set +e
+        _build/tests/pq_timing_test 20000 | tee timing.txt
+        rc=${PIPESTATUS[0]}
+        cat timing.txt >> "$GITHUB_STEP_SUMMARY"
+        if [ "$rc" = 2 ]; then echo "::warning::timing test inconclusive (positive control not detected)"; exit 0; fi
+        exit "$rc"
