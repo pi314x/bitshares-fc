@@ -8,7 +8,10 @@
  * confidence, i.e. a timing leak. Measurements are cropped at several percentiles, as in
  * dudect, to reduce noise; the largest |t| over the crops is reported.
  *
- * Usage: pq_timing_test [samples per class, default 2000]
+ * Usage: pq_timing_test [samples per class, default 2000] [dit]
+ *   dit: on aarch64, set PSTATE.DIT (Data Independent Timing, Armv8.4) before measuring.
+ *        Arm guarantees data-independent latency of data-processing instructions only
+ *        with DIT set; this option shows whether a difference comes from that.
  * Exit code 1 if an operation that must be constant time shows |t| > 10.
  *
  * Positive control: the legacy fc::ecc ECDH multiplies with the variable-time
@@ -32,6 +35,25 @@
 #include <random>
 #include <string>
 #include <vector>
+
+#if defined(__aarch64__) && defined(__linux__)
+#include <sys/auxv.h>
+#ifndef HWCAP_DIT
+#define HWCAP_DIT (1 << 24)
+#endif
+/// Sets PSTATE.DIT if the CPU supports it; returns the value read back.
+static bool enable_dit()
+{
+   if( !( getauxval( AT_HWCAP ) & HWCAP_DIT ) )
+      return false;
+   __asm__ volatile( ".inst 0xd503415f" ::: "memory" );   // msr dit, #1
+   uint64_t v = 0;
+   __asm__ volatile( "mrs %0, s3_3_c4_c2_5" : "=r"( v ) );   // mrs x, dit
+   return ( v >> 24 ) & 1;
+}
+#else
+static bool enable_dit() { return false; }
+#endif
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <x86intrin.h>
@@ -106,6 +128,13 @@ namespace {
 int main( int argc, char** argv )
 {
    const size_t samples = argc > 1 ? std::strtoul( argv[1], nullptr, 10 ) : 2000;
+   if( argc > 2 && std::string( argv[2] ) == "dit" )
+   {
+      const bool on = enable_dit();
+      std::printf( "PSTATE.DIT: %s\n", on ? "enabled" : "not available on this CPU / platform" );
+      if( !on )
+         return 3;
+   }
    const double threshold = 10.0;
    bool leak = false;
 
