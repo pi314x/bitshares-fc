@@ -18,6 +18,7 @@
 #include <fc/container/zeroed_array.hpp>
 #include <fc/crypto/elliptic.hpp>
 #include <fc/crypto/sha256.hpp>
+#include <memory>
 #include <fc/crypto/sha512.hpp>
 #include <fc/exception/exception.hpp>
 #include <fc/io/raw_fwd.hpp>
@@ -179,6 +180,23 @@ namespace fc { namespace pq {
 
    /// SHA3-256 (FIPS 202), as used for key commitments.
    fc::sha256 sha3_256( const char* data, size_t size );
+
+   /// Incremental SHA3-256 (FIPS 202), for inputs too large to buffer (such as the chain state
+   /// hash of BSIP PQ-C section 6). result() finishes the hash; write() after it is an error.
+   class sha3_256_encoder
+   {
+   public:
+      sha3_256_encoder();
+      ~sha3_256_encoder();
+      sha3_256_encoder( const sha3_256_encoder& ) = delete;
+      sha3_256_encoder& operator=( const sha3_256_encoder& ) = delete;
+      void write( const char* data, size_t size );
+      void put( char c ) { write( &c, 1 ); }
+      fc::sha256 result();
+   private:
+      struct impl;
+      std::unique_ptr<impl> my;
+   };
 
    /// HKDF-SHA-512 (RFC 5869, SP 800-56C) with an empty salt, for key schedules built on
    /// fc::pq (e.g. the P2P hybrid handshake). out_len <= 255 * 64.

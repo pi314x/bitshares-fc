@@ -498,6 +498,17 @@ BOOST_AUTO_TEST_CASE( commitments )
    // SHA3-256("") known answer (FIPS 202)
    BOOST_CHECK_EQUAL( sha3_256( "", 0 ).str(), "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a" );
 
+   // The incremental encoder matches the one-shot hash ("abc", FIPS 202 known answer)
+   {
+      sha3_256_encoder enc;
+      enc.put( 'a' );
+      enc.write( "bc", 2 );
+      const auto h = enc.result();
+      BOOST_CHECK_EQUAL( h.str(), "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532" );
+      BOOST_CHECK( h == sha3_256( "abc", 3 ) );
+      BOOST_CHECK_THROW( enc.write( "x", 1 ), fc::exception );
+   }
+
    const auto pk = private_key::from_seed( scheme::slh_dsa_sha2_128s, digest_of( "r" ) ).get_public_key();
    const auto r1 = recovery_commitment( pk, std::vector<char>( 32, 's' ) );
    const auto r2 = recovery_commitment( pk, std::vector<char>( 32, 't' ) );

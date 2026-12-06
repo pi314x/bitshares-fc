@@ -190,6 +190,39 @@ fc::sha256 sha3_256( const char* data, size_t size )
    return result;
 }
 
+struct sha3_256_encoder::impl
+{
+   std::unique_ptr<EVP_MD, decltype(&EVP_MD_free)> md{ EVP_MD_fetch( nullptr, "SHA3-256", nullptr ), &EVP_MD_free };
+   std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx{ EVP_MD_CTX_new(), &EVP_MD_CTX_free };
+   bool finished = false;
+};
+
+sha3_256_encoder::sha3_256_encoder() : my( new impl )
+{
+   FC_ASSERT( my->md, "OpenSSL digest SHA3-256 unavailable" );
+   FC_ASSERT( my->ctx && EVP_DigestInit_ex2( my->ctx.get(), my->md.get(), nullptr ) == 1 );
+}
+
+sha3_256_encoder::~sha3_256_encoder() = default;
+
+void sha3_256_encoder::write( const char* data, size_t size )
+{
+   FC_ASSERT( !my->finished, "SHA3-256 encoder already finished" );
+   FC_ASSERT( EVP_DigestUpdate( my->ctx.get(), data, size ) == 1 );
+}
+
+fc::sha256 sha3_256_encoder::result()
+{
+   FC_ASSERT( !my->finished, "SHA3-256 encoder already finished" );
+   my->finished = true;
+   unsigned char out[EVP_MAX_MD_SIZE];
+   unsigned int len = 0;
+   FC_ASSERT( EVP_DigestFinal_ex( my->ctx.get(), out, &len ) == 1 && len == 32 );
+   fc::sha256 result;
+   std::copy( out, out + 32, reinterpret_cast<unsigned char*>( result.data() ) );
+   return result;
+}
+
 std::vector<unsigned char> hkdf_sha512( const std::vector<unsigned char>& ikm, const std::string& info, size_t out_len )
 {
    FC_ASSERT( out_len > 0 && out_len <= 255 * 64, "Invalid HKDF output length" );
