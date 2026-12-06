@@ -47,6 +47,10 @@ jobs:
         mkdir -p "$CCACHE_DIR"
         make -j 2 -C _build
         df -h
+    - name: Check two-level namespace (static OpenSSL cannot interpose, see POST_QUANTUM.md)
+      run: |
+        otool -hv _build/tests/all_tests
+        otool -hv _build/tests/all_tests | grep -q TWOLEVEL
     - name: Unit-Tests
       run: |
         parallel echo Running {}\; sh -c "./{}" <<_EOT_

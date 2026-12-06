@@ -87,7 +87,7 @@ Assurance builds (none of them is for a node; all are refused together with
 | Build option | What it checks | Run |
 |---|---|---|
 | `FC_SANITIZE=address,undefined` | Memory errors and undefined behaviour in `pq_test` | `tests/pq_test` |
-| `FC_BUILD_FUZZERS=ON` (Clang) | libFuzzer targets in `tests/fuzz/`: all deserializers, variant parsing, hybrid `open`, and **differential** targets that abort if the vendored code and OpenSSL disagree on a signature verification or an ML-KEM decapsulation | `tests/fuzz_<name> -max_total_time=300 <corpus dir>` |
+| `FC_BUILD_FUZZERS=ON` (Clang) | libFuzzer targets in `tests/fuzz/`: all deserializers, variant parsing, hybrid `open`, and **differential** targets that abort if the vendored code and OpenSSL disagree on a signature verification or an ML-KEM decapsulation. `FC_FUZZING_ENGINE` links another engine (OSS-Fuzz: `$LIB_FUZZING_ENGINE`, see `oss-fuzz/`) | `tests/fuzz_<name> -max_total_time=300 <corpus dir>` |
 | `FC_PQ_CT_TESTING=ON` | Constant time: secret inputs are marked undefined for valgrind, which reports any branch or memory access that depends on them (ML-DSA keygen/sign, SLH-DSA keygen/sign, ML-KEM keygen/encaps/decaps incl. implicit rejection) | `valgrind --error-exitcode=1 tests/pq_ct_test` |
 | `FC_PQ_FAULT_INJECTION=ON` | The dual-verification rule: forcing either verifier to the wrong answer makes the signature invalid and is counted | `tests/pq_fault_test` |
 | (normal build) | Statistical timing test (dudect method, Welch t-test, \|t\| > 10 = leak) for ML-KEM decapsulation (valid vs invalid ciphertext; fixed vs random z), SLH-DSA signing (report only) and ECDH (hybrid KEM and `get_shared_secret`), with the former variable-time ECDH as positive control | `tests/pq_timing_test 20000` |
@@ -135,7 +135,21 @@ is a regular gate again.
 Linking: on Linux, fc links the static OpenSSL with `--exclude-libs,libcrypto.a:libssl.a`, so
 executables do not re-export its symbols. Otherwise shared libraries that bring the system
 OpenSSL (for example libcurl in bitshares-core) would be bound to the static copy, mixing two
-OpenSSL versions in one process. `pq.hpp`'s serializers are forward-declared in
+OpenSSL versions in one process. macOS and Windows were reviewed for the same question and need
+no linker option:
+
+- macOS: executables and dylibs are linked with the two-level namespace (ld64's default, and fc
+  sets neither `-flat_namespace` nor `-undefined dynamic_lookup`). Every undefined symbol of a
+  dylib records the library it comes from, so libcurl's `SSL_*` calls bind to the libssl it was
+  linked against, whatever the executable exports. Only `DYLD_FORCE_FLAT_NAMESPACE` or
+  `DYLD_INSERT_LIBRARIES` (an attacker who controls the environment, outside the threat model)
+  change that. The macOS workflow checks the `TWOLEVEL` flag of the test executable.
+- Windows (MSVC and MinGW): a PE executable exports only symbols marked `__declspec(dllexport)`
+  or listed in a `.def` file, and every import names its DLL. The static OpenSSL is not exported
+  and cannot satisfy another DLL's imports. MinGW's automatic export applies to DLLs only, and
+  fc is built as a static library.
+
+`pq.hpp`'s serializers are forward-declared in
 `fc/io/raw_fwd.hpp`, so `fc::raw::pack` / `unpack` find them whatever the include order.
 
 The constant-time check does not see variable-latency instructions (such as division on
@@ -154,7 +168,8 @@ Still open in fc:
 
 - HQC-128 in the hybrid KEM: NIST has not yet published a draft standard (FIPS 207
   expected); the component id is reserved.
-- OSS-Fuzz integration (needs acceptance by the OSS-Fuzz project).
+- OSS-Fuzz: the project files are in `oss-fuzz/` (see its README); OSS-Fuzz must accept
+  the project, and the maintainers must name the contacts.
 - Timing measurements on dedicated, quiet hardware (on ARM64 with and without DIT) in
   addition to shared CI runners.
 - FN-DSA once FIPS 206 is final.

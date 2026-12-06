@@ -53,5 +53,6 @@ Guidance for AI coding agents working in this repository (bitshares-fc).
   hard-code a single algorithm.
 - New hashes in protocol formats must be 256 bits or longer.
 - Every parser must enforce size limits before it allocates memory. Add a fuzz target
-  for every new deserializer.
+  for every new deserializer, and list it in `tests/CMakeLists.txt`, in both fuzz loops of
+  `.github/workflows/pq-assurance.yml` / `pq-nightly.yml`, and in `oss-fuzz/build.sh`.
 - Never log, print or serialize private keys or seeds unencrypted.

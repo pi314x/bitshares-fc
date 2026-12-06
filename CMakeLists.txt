@@ -20,6 +20,10 @@ MESSAGE(STATUS "Configuring project fc located in: ${CMAKE_CURRENT_SOURCE_DIR}")
 set( FC_SANITIZE "" CACHE STRING "Build with these sanitizers (e.g. address,undefined)" )
 # FC_BUILD_FUZZERS: libFuzzer targets in tests/fuzz (Clang only). Instruments all of fc.
 OPTION( FC_BUILD_FUZZERS "Build libFuzzer targets (requires Clang)" OFF )
+# FC_FUZZING_ENGINE: link flags of an external fuzzing engine, e.g. OSS-Fuzz's $LIB_FUZZING_ENGINE.
+# Then the compile flags (instrumentation, sanitizers) come from CFLAGS / CXXFLAGS alone.
+# Empty: libFuzzer (-fsanitize=fuzzer-no-link for fc, -fsanitize=fuzzer for the targets).
+set( FC_FUZZING_ENGINE "" CACHE STRING "Link flags of an external fuzzing engine (OSS-Fuzz)" )
 if( FC_SANITIZE )
   message( STATUS "Sanitizers: ${FC_SANITIZE}" )
   add_compile_options( -fsanitize=${FC_SANITIZE} -fno-omit-frame-pointer -fno-sanitize-recover=all )
@@ -30,7 +34,9 @@ if( FC_BUILD_FUZZERS )
   if( NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang" )
     message( FATAL_ERROR "FC_BUILD_FUZZERS requires Clang (libFuzzer)" )
   endif()
-  add_compile_options( -fsanitize=fuzzer-no-link )
+  if( NOT FC_FUZZING_ENGINE )
+    add_compile_options( -fsanitize=fuzzer-no-link )
+  endif()
 endif()
 SET( CMAKE_AUTOMOC OFF )
 

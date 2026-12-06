@@ -1,0 +1,18 @@
+# OSS-Fuzz project definition for bitshares-fc's post-quantum layer (fc::pq).
+# To submit: copy this directory to projects/bitshares-fc in google/oss-fuzz and open a
+# pull request there (see README.md). The contacts must be filled in by the maintainers.
+homepage: "https://github.com/bitshares/bitshares-fc"
+language: c++
+main_repo: "https://github.com/bitshares/bitshares-fc"
+primary_contact: ""      # maintainer address, required by OSS-Fuzz
+auto_ccs: []
+fuzzing_engines:
+  - libfuzzer
+  - afl
+  - honggfuzz
+sanitizers:
+  - address
+  - undefined
+# MemorySanitizer would need Boost, OpenSSL and libc++ all built with MSan; not set up yet.
+architectures:
+  - x86_64

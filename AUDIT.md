@@ -78,12 +78,14 @@ Out of scope: bitshares-core consensus rules (separate audits per hardfork), wal
 - HQC is reserved but not implemented (no NIST draft yet).
 - The ML-KEM timing test varies only the implicit-rejection secret z; varying the seed d
   also varies the public rho, whose rejection sampling legitimately takes variable time.
-- Fuzzing so far: CI minutes per target plus a nightly 30-minute run per target; no
-  OSS-Fuzz integration.
+- Fuzzing so far: CI minutes per target plus a nightly 30-minute run per target. OSS-Fuzz
+  project files are ready in `oss-fuzz/` (build checked locally with the OSS-Fuzz
+  environment variables); continuous fuzzing starts once OSS-Fuzz accepts the project.
 - Static OpenSSL symbols were re-exported by executables, so shared libraries that load the
   system OpenSSL (libcurl in bitshares-core) could be bound to the static copy. Fixed on
-  Linux with `--exclude-libs,libcrypto.a:libssl.a`; macOS and Windows builds still need a
-  review of the same question.
+  Linux with `--exclude-libs,libcrypto.a:libssl.a`. macOS (two-level namespace) and Windows
+  (explicit PE exports, imports bound to their DLL) were reviewed and are not affected; see
+  POST_QUANTUM.md, "Linking".
 - Timing differences on ARM64 runners (ML-KEM fixed vs random z, SLH-DSA fixed vs random
   key; x86-64 clean). Analysed (see POST_QUANTUM.md): the ML-KEM effect was a measurement
   artifact (different construction paths of the two classes, fixed); the SLH-DSA effect is the
